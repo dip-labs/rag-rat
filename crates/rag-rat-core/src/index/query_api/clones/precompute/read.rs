@@ -17,7 +17,7 @@ use super::*;
 /// `overlap = token_len`, so they survive every θ). A present-but-STALE generation
 /// (content_revision drifted) is still served — the "mildly stale OK" contract; per-edge staleness
 /// is dropped by the `file_sha` join.
-pub(in super::super) fn precomputed_pairs_if_eligible(
+pub(crate) fn precomputed_pairs_if_eligible(
     conn: &Connection,
     by_id: &BTreeMap<i64, &SymbolBag>,
     theta: f64,

@@ -78,6 +78,7 @@ pub use query_api::{
     CloneIneligibilityReason, CloneMember, CloneSymbolSelector, ClonesForSymbolResult,
     DatabaseFileHealth, FindClonesOptions, FindClonesResult, FreelistReclaim,
     FreelistReclaimReport, GcReport, GlobalFtsStatus, GlobalStatus, ImportantSymbolsRequest,
+    LensCloneGraphMeta, LensClonePartner, LensCloneRefine, LensCloneRegion, LensFileClones,
     MemoryCounts, MemoryKindCounts, OracleShaSnapshots, PapertrailCursor, RepoContent,
     RepoFreshness, RepoPapertrail, RepoStatus, RoiFactors, SearchRequest, SyncCatchUpReport,
     TextCloneMatch, WAL_CHECKPOINT_MIN_BYTES, WalCheckpointReport, WorktreeOverlay,
@@ -199,6 +200,13 @@ pub struct IndexDatabase {
     /// connection, so batch tests can assert the once-per-pass rebuild cardinality.
     #[cfg(test)]
     pub(crate) logical_symbol_rebuilds: AtomicUsize,
+    /// #216 lens: the filtered clone edge set + components for ONE
+    /// (clone generation, content_revision, theta) key — the interactive
+    /// `/api/file/clones` path must not pay a repository-wide bag+edge scan
+    /// per editor request. Interior mutability because the composition takes
+    /// `&self`; a key mismatch (content moved or theta changed) rebuilds.
+    pub(crate) lens_clone_graph_cache:
+        std::sync::Mutex<Option<query_api::LensCloneGraphCacheEntry>>,
 }
 
 #[derive(Debug, Clone)]

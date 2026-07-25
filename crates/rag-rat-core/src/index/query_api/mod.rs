@@ -18,6 +18,7 @@ mod global_status;
 mod graph;
 mod history;
 mod importance;
+mod lens;
 mod memory;
 mod oracle_runs;
 mod search;
@@ -47,6 +48,10 @@ pub use global_status::{
     RepoFreshness, RepoPapertrail, RepoStatus, WorktreeOverlay,
 };
 pub use importance::ImportantSymbolsRequest;
+pub(crate) use lens::LensCloneGraphCacheEntry;
+pub use lens::clones::{
+    LensCloneGraphMeta, LensClonePartner, LensCloneRefine, LensCloneRegion, LensFileClones,
+};
 pub use memory::SyncCatchUpReport;
 pub use oracle_runs::OracleShaSnapshots;
 pub use search::SearchRequest;
