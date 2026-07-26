@@ -251,7 +251,7 @@ async fn new_routes_reject_missing_or_invalid_parameters() {
 }
 
 #[tokio::test]
-async fn symbol_graph_hops_and_chunk_routes_preserve_spike_wrappers() {
+async fn symbol_graph_hops_and_chunk_routes_preserve_endpoint_wrappers() {
     let (root, config) = test_config();
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(

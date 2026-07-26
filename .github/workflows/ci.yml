@@ -128,3 +128,18 @@ jobs:
           # Tokenless upload works for public repos; CODECOV_TOKEN is used if the secret is set.
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
+
+  lens-extension:
+    name: vscode lens extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
+      # Strict typecheck, dual Node/web production bundles, transport tests, and a clean
+      # dependency audit — the whole TS tree is otherwise invisible to CI (#216).
+      - run: npm ci && npm run package && npm test && npm audit --audit-level=moderate
+        working-directory: editors/vscode

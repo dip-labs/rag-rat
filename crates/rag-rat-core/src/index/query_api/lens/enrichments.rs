@@ -217,7 +217,8 @@ impl IndexDatabase {
                 root_cause: record.root_cause,
                 decision_chosen: record.decision_chosen,
                 outcome_summary: record.outcome_summary,
-                // Keep the spike's field name while surfacing the mechanically resolved status.
+                // Keep the endpoint contract's field name while surfacing the mechanically
+                // resolved status.
                 outcome_status_model: record.outcome_status.as_db_str().to_string(),
                 outcome_claim_verified: i64::from(record.outcome_claim_verified),
                 decision_provenance_verified: i64::from(record.decision_provenance_verified),

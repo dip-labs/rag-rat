@@ -21,7 +21,7 @@ use super::super::clones::{
 };
 use crate::index::IndexDatabase;
 
-/// One cloned region in the requested file (shim `clone_regions[]` shape).
+/// One cloned region in the requested file (the #216 `clone_regions[]` contract shape).
 #[derive(Debug, Serialize)]
 pub struct LensCloneRegion {
     pub start_line: i64,

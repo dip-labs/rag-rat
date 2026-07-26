@@ -164,7 +164,10 @@ export class LensClient {
     for (const [k, v] of Object.entries(params ?? {})) {
       url.searchParams.set(k, v);
     }
-    const res = await fetch(url.toString(), { headers: requestHeaders(endpoint) });
+    const res = await fetch(url.toString(), {
+      headers: requestHeaders(endpoint),
+      signal: AbortSignal.timeout(35_000),
+    });
     if (!res.ok) {
       const body = (await res.text()).slice(0, 200);
       throw new Error(`${route} -> ${res.status}: ${body}`);
@@ -234,7 +237,7 @@ export class LensClient {
     const decoder = new TextDecoder();
     let buffered = '';
     while (!signal.aborted) {
-      const { done, value } = await reader.read();
+      const { done, value } = await readWithTimeout(reader);
       if (done) {
         break;
       }
@@ -261,6 +264,31 @@ function requestHeaders(endpoint: LensEndpoint, accept = 'application/json'): He
   return endpoint.token
     ? { Accept: accept, Authorization: `Bearer ${endpoint.token}` }
     : { Accept: accept };
+}
+
+// > 2× the server's 16s keep-alive interval: a silent half-open connection (sleep/wake, VPN,
+// NAT drop) otherwise parks `reader.read()` forever and refresh silently dies.
+const SSE_STALL_MS = 40_000;
+
+function readWithTimeout(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`/api/events produced no data for ${SSE_STALL_MS / 1000}s`)),
+      SSE_STALL_MS,
+    );
+    reader.read().then(
+      (result) => {
+        clearTimeout(timer);
+        resolve(result);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
 }
 
 function parseVersionEvent(block: string): VersionToken | undefined {

@@ -52,6 +52,13 @@ export class LensEndpointResolver {
     }
 
     for (const folder of discoveryFolders()) {
+      // On web/virtual workspaces the fs is virtual, so a committed
+      // `.rag-rat/sockets/lens.json` would be repository content — an attacker-controlled
+      // redirect target for a browser-issued loopback request. Web hosts must use the
+      // explicitly configured global server URL instead.
+      if (folder.uri.scheme !== 'file') {
+        continue;
+      }
       const uri = vscode.Uri.joinPath(folder.uri, '.rag-rat', 'sockets', 'lens.json');
       try {
         const bytes = await vscode.workspace.fs.readFile(uri);
@@ -77,7 +84,9 @@ export class LensEndpointResolver {
         }
       }
     }
-    throw new Error('no Lens discovery file found; start `rag-rat mcp` or configure a server URL');
+    throw new Error(
+      'no Lens discovery file found; start `rag-rat mcp` in a local workspace or run "rag-rat Lens: Configure Server"',
+    );
   }
 }
 

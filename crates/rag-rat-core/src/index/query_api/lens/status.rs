@@ -85,64 +85,36 @@ impl IndexDatabase {
 }
 
 fn lens_revision(conn: &rusqlite::Connection, repo_id: &str) -> anyhow::Result<String> {
-    let values: (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) = conn
-        .query_row(
-            "SELECT
+    // Clone-graph publication and in-place delta epochs must move the revision too: a `clones
+    // build` completing on an unchanged index must still invalidate connected editors.
+    let values: Vec<i64> = conn.query_row(
+        "SELECT
                  (SELECT COUNT(*) FROM repo_memories WHERE repo_id = ?1),
                  (SELECT COALESCE(MAX(updated_at_ms), 0) FROM repo_memories WHERE repo_id = ?1),
                  (SELECT COUNT(*) FROM repo_memory_bindings WHERE repo_id = ?1),
                  (SELECT COALESCE(MAX(created_at_ms), 0) FROM repo_memory_bindings WHERE repo_id = \
-             ?1),
+         ?1),
                  (SELECT COUNT(*) FROM memory_reality WHERE repo_id = ?1),
                  (SELECT COALESCE(MAX(checked_at_ms), 0) FROM memory_reality WHERE repo_id = ?1),
                  (SELECT COUNT(*) FROM memory_summaries WHERE repo_id = ?1),
                  (SELECT COALESCE(MAX(generated_at_ms), 0) FROM memory_summaries WHERE repo_id = \
-             ?1),
+         ?1),
                  (SELECT COUNT(*) FROM git_file_changes WHERE repo_id = ?1),
                  (SELECT COALESCE(MAX(id), 0) FROM git_file_changes WHERE repo_id = ?1),
                  (SELECT COUNT(*) FROM papertrail_refs WHERE repo_id = ?1),
                  (SELECT COALESCE(MAX(discovered_at_ms), 0) FROM papertrail_refs WHERE repo_id = \
-             ?1),
+         ?1),
                  (SELECT COUNT(*) FROM papertrail_distill WHERE repo_id = ?1),
                  (SELECT COALESCE(MAX(distilled_at_ms), 0) FROM papertrail_distill WHERE repo_id = \
-             ?1)",
-            [repo_id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                    row.get(10)?,
-                    row.get(11)?,
-                    row.get(12)?,
-                    row.get(13)?,
-                ))
-            },
-        )?;
-    Ok(format!(
-        "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
-        values.0,
-        values.1,
-        values.2,
-        values.3,
-        values.4,
-        values.5,
-        values.6,
-        values.7,
-        values.8,
-        values.9,
-        values.10,
-        values.11,
-        values.12,
-        values.13,
-    ))
+         ?1),
+                 (SELECT COALESCE(MAX(generation), 0) FROM clone_graph_generations WHERE repo_id = \
+         ?1),
+                 (SELECT COALESCE(MAX(delta_files_applied), 0) FROM clone_graph_generations WHERE \
+         repo_id = ?1)",
+        [repo_id],
+        |row| (0..16).map(|column| row.get(column)).collect::<rusqlite::Result<Vec<i64>>>(),
+    )?;
+    Ok(values.iter().map(i64::to_string).collect::<Vec<_>>().join(":"))
 }
 
 fn count(conn: &rusqlite::Connection, sql: &str) -> anyhow::Result<u64> {

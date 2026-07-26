@@ -109,6 +109,10 @@
         "title": "rag-rat Lens: Configure Server"
       },
       {
+        "command": "rag-rat-lens.showLog",
+        "title": "rag-rat Lens: Show Log"
+      },
+      {
         "command": "rag-rat-lens.showCallers",
         "title": "rag-rat Lens: Show Callers"
       },

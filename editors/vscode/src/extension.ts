@@ -7,7 +7,7 @@ import { LensDiagnostics } from './diagnostics';
 import { GraphHoverProvider } from './hover';
 import { registerSignalCommands, SignalLensProvider } from './lenses';
 import { MEMORY_DOC_SCHEME, MemoryCodeLensProvider, MemoryDocProvider, showMemoriesQuickPick } from './memories';
-import { logError, logInfo } from './output';
+import { logError, logInfo, showLog } from './output';
 import { LensOverlays } from './overlays';
 import { registerSidebar } from './sidebar';
 import { FileStore } from './store';
@@ -145,9 +145,10 @@ export function activate(context: vscode.ExtensionContext): void {
       await Promise.all([refreshStatus(), refreshVisibleEditors()]);
     }),
     vscode.commands.registerCommand('rag-rat-lens.configureServer', async () => {
+      const previousUrl = config.inspect<string>('serverUrl')?.globalValue?.trim() ?? '';
       const serverUrl = await vscode.window.showInputBox({
         prompt: 'Hosted rag-rat Lens server URL (leave empty to use workspace discovery)',
-        value: config.inspect<string>('serverUrl')?.globalValue ?? '',
+        value: previousUrl,
         ignoreFocusOut: true,
       });
       if (serverUrl === undefined) {
@@ -163,7 +164,15 @@ export function activate(context: vscode.ExtensionContext): void {
       if (token === undefined) {
         return;
       }
-      const normalizedUrl = serverUrl.trim() ? normalizeServerUrl(serverUrl) : '';
+      let normalizedUrl = '';
+      try {
+        normalizedUrl = serverUrl.trim() ? normalizeServerUrl(serverUrl) : '';
+      } catch (error) {
+        void vscode.window.showErrorMessage(
+          `Invalid Lens server URL: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        return;
+      }
       if (normalizedUrl) {
         const secretKey = serverTokenSecret(normalizedUrl);
         if (token.trim()) {
@@ -173,6 +182,11 @@ export function activate(context: vscode.ExtensionContext): void {
         }
       }
       await config.update('serverUrl', normalizedUrl, vscode.ConfigurationTarget.Global);
+      // Never leave the previous origin's credential behind after a URL change — a stale secret
+      // must not follow the extension to a new server.
+      if (previousUrl && previousUrl !== normalizedUrl) {
+        await context.secrets.delete(serverTokenSecret(previousUrl));
+      }
       resolver.invalidate();
       invalidateViews();
       restartEvents();
@@ -182,7 +196,7 @@ export function activate(context: vscode.ExtensionContext): void {
       'rag-rat-lens.openLocation',
       async ({ path, line }: { path: string; line: number }) => {
         const folder = vscode.workspace.workspaceFolders?.[0];
-        if (!folder) {
+        if (!folder || !isSafeRepoPath(path)) {
           return;
         }
         const doc = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(folder.uri, path));
@@ -192,6 +206,7 @@ export function activate(context: vscode.ExtensionContext): void {
         editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
       },
     ),
+    vscode.commands.registerCommand('rag-rat-lens.showLog', () => showLog()),
     vscode.commands.registerCommand('rag-rat-lens.showMemories', (memories: Parameters<typeof showMemoriesQuickPick>[0]) =>
       showMemoriesQuickPick(memories),
     ),
@@ -232,4 +247,13 @@ function delay(ms: number, signal: AbortSignal): Promise<void> {
     }, ms);
     signal.addEventListener('abort', onAbort, { once: true });
   });
+}
+
+// Server responses are repository-intelligence data, not filesystem authority: a hosted server
+// must never steer the extension outside the workspace root.
+function isSafeRepoPath(path: string): boolean {
+  if (!path || path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path)) {
+    return false;
+  }
+  return !path.split(/[\\/]+/).some((segment) => segment === '..');
 }

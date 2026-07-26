@@ -17,8 +17,9 @@ pub struct LensCallees {
     pub callees: Vec<LensSymbolHop>,
 }
 
-/// Compatibility projection of the spike hop. Reindex-churning edge, file, and symbol row ids are
-/// deliberately omitted; `qname`, `path`, and the callsite line are the stable editor references.
+/// Compatibility projection of the #216 endpoint hop. Reindex-churning edge, file, and symbol
+/// row ids are deliberately omitted; `qname`, `path`, and the callsite line are the stable
+/// editor references.
 #[derive(Debug, Serialize)]
 pub struct LensSymbolHop {
     pub edge_kind: String,
