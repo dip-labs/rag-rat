@@ -401,7 +401,8 @@ LENS_TOKEN="$(openssl rand -hex 32)" rag-rat serve \
 ```
 
 Every non-preflight request uses `Authorization: Bearer <token>`. Allowed origins are matched
-exactly; wildcard CORS is never emitted.
+exactly; wildcard CORS is never emitted. The built-in listener is plain HTTP, so terminate TLS in a
+trusted reverse proxy or tunnel before exposing a non-loopback server across an untrusted network.
 
 By default every repo's index and memories live in **one consolidated database per machine**
 (`$XDG_DATA_HOME/rag-rat/rag-rat.sqlite`; override with `RAG_RAT_DATA_DIR`), so a deleted checkout or
