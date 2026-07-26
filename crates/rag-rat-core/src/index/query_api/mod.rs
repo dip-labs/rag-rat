@@ -53,9 +53,9 @@ pub use lens::clones::{
 };
 pub use lens::{
     LensCallees, LensCallers, LensChunkText, LensCloneGraphCache, LensCouplingPartner,
-    LensDispatchDetail, LensFileCoupling, LensFileGraph, LensFileMemories, LensFileMemory,
-    LensFileSymbolGraph, LensFileSymbols, LensGraphCallerCounts, LensStatus, LensSymbol,
-    LensSymbolHop, LensVersion,
+    LensDecisionRecord, LensDispatchDetail, LensFileCoupling, LensFileGraph, LensFileMemories,
+    LensFileMemory, LensFilePapertrail, LensFileSymbolGraph, LensFileSymbols,
+    LensGraphCallerCounts, LensPapertrailRef, LensStatus, LensSymbol, LensSymbolHop, LensVersion,
 };
 pub use memory::SyncCatchUpReport;
 pub use oracle_runs::OracleShaSnapshots;

@@ -460,6 +460,127 @@ fn file_enrichments_scope_memories_and_order_coupling() {
     assert_eq!(coupling[0].last_co_change_at_s, 123);
 }
 
+#[test]
+fn file_papertrail_resolves_refs_and_selected_decision_anchors() {
+    let (_temp, config) = indexed_config();
+    let db = IndexDatabase::open_config(&config).unwrap();
+    let conn = db.storage.connection();
+    let repo_id = db.active_repo_id.as_str();
+
+    conn.execute(
+        "INSERT INTO papertrail_items(
+             tracker, project, item_kind, item_key, url, state, \
+         title, body,
+             synced_at_ms, repo_id, state_normalized
+         ) VALUES (
+             \
+         'github', 'o/r', 'issue', '5', 'https://github.com/o/r/issues/5',
+             'open', 'Tracked issue', 'body', 0, ?1, 'open'
+         )",
+        [repo_id],
+    )
+    .unwrap();
+    for (source_text, discovered_at_ms) in [("newest #5", 2), ("older #5", 1)] {
+        conn.execute(
+            "INSERT INTO papertrail_refs(
+                 tracker, project, item_key, item_kind, ref_kind, source_kind,
+                 source_path, source_text, discovered_at_ms, repo_id
+             ) VALUES ('github', 'o/r', '5', NULL, 'annotation', 'file',
+                       'src/lib.rs', ?1, ?2, ?3)",
+            params![source_text, discovered_at_ms, repo_id],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO papertrail_refs(
+             tracker, project, item_key, item_kind, ref_kind, source_kind,
+             source_path, source_text, discovered_at_ms, repo_id
+         ) VALUES ('github', 'o/r', '9', NULL, 'annotation', 'file',
+                   'src/lib.rs', 'unmirrored #9', 3, ?1)",
+        [repo_id],
+    )
+    .unwrap();
+
+    let target_logical: i64 = conn
+        .query_row(
+            "SELECT member.logical_symbol_id
+             FROM logical_symbol_members member
+             JOIN symbols symbol ON symbol.id = member.symbol_id
+             WHERE symbol.name = 'target'
+             LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    conn.execute(
+        "INSERT INTO papertrail_distill(
+             tracker, project, item_kind, item_key, distill_input_hash, pipeline_version,
+             root_issue, root_cause, decision_chosen, outcome_summary, outcome_status_model,
+             fix_edge_source, thread_shape, outcome_claim_verified,
+             decision_provenance_verified, anchors_qualified_count, revert_override,
+             distilled_at_ms, repo_id
+         ) VALUES (
+             'github', 'o/r', 'issue', '5', 'sha256:5', 3,
+             'Root issue', 'Root cause', 'Chosen fix', 'Outcome', 'landed',
+             'provider', 'investigation', 1, 1, 1, 1, 10, ?1
+         )",
+        [repo_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO papertrail_distill_anchors(
+             tracker, project, item_kind, item_key, anchor_kind, logical_symbol_id,
+             name, resolved, candidate_ordinal, selected, repo_id
+         ) VALUES ('github', 'o/r', 'issue', '5', 'symbol', ?1,
+                   'target', 1, 0, 1, ?2)",
+        params![rag_rat_base::serde_big_id::format_sym_handle(target_logical), repo_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO papertrail_distill(
+             tracker, project, item_kind, item_key, distill_input_hash, pipeline_version,
+             root_issue, fix_edge_source, thread_shape, anchors_qualified_count,
+             distilled_at_ms, repo_id
+         ) VALUES ('github', 'o/r', 'issue', '7', 'sha256:7', 3,
+                   'File decision', 'text', 'investigation', 1, 20, ?1)",
+        [repo_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO papertrail_distill_anchors(
+             tracker, project, item_kind, item_key, anchor_kind, file_path, name,
+             resolved, candidate_ordinal, selected, repo_id
+         ) VALUES ('github', 'o/r', 'issue', '7', 'file', 'src/lib.rs',
+                   'src/lib.rs', 1, 0, 1, ?1)",
+        [repo_id],
+    )
+    .unwrap();
+
+    let papertrail = db.lens_file_papertrail("src/lib.rs").unwrap();
+    assert_eq!(papertrail.refs.len(), 2, "duplicate textual refs collapse by item identity");
+    let issue = papertrail.refs.iter().find(|reference| reference.item_key == "5").unwrap();
+    assert_eq!(issue.item_kind, "issue", "a nullable GitHub ref probes issue before PR");
+    assert_eq!(issue.source_text, "newest #5");
+    assert_eq!(issue.title.as_deref(), Some("Tracked issue"));
+    assert_eq!(issue.state_normalized.as_deref(), Some("open"));
+    let unmirrored = papertrail.refs.iter().find(|reference| reference.item_key == "9").unwrap();
+    assert_eq!(unmirrored.url.as_deref(), Some("https://github.com/o/r/issues/9"));
+
+    assert_eq!(papertrail.decisions.len(), 2);
+    let symbol = papertrail.decisions.iter().find(|decision| decision.item_key == "5").unwrap();
+    assert!(symbol.line.is_some());
+    assert_eq!(symbol.title.as_deref(), Some("Tracked issue"));
+    assert_eq!(
+        symbol.outcome_status_model, "reverted",
+        "the compatibility field carries effective status, not the overridden model claim"
+    );
+    assert_eq!(symbol.outcome_claim_verified, 1);
+    assert_eq!(symbol.decision_provenance_verified, 1);
+    let file = papertrail.decisions.iter().find(|decision| decision.item_key == "7").unwrap();
+    assert_eq!(file.line, None);
+    assert_eq!(file.root_issue.as_deref(), Some("File decision"));
+}
+
 fn indexed_config() -> (tempfile::TempDir, Config) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_path_buf();

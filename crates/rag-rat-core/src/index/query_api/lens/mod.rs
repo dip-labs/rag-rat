@@ -14,7 +14,10 @@ mod status;
 
 pub use chunks::LensChunkText;
 pub use clones::LensCloneGraphCache;
-pub use enrichments::{LensCouplingPartner, LensFileCoupling, LensFileMemories, LensFileMemory};
+pub use enrichments::{
+    LensCouplingPartner, LensDecisionRecord, LensFileCoupling, LensFileMemories, LensFileMemory,
+    LensFilePapertrail, LensPapertrailRef,
+};
 pub use files::{
     LensDispatchDetail, LensFileGraph, LensFileSymbolGraph, LensFileSymbols, LensGraphCallerCounts,
     LensSymbol,

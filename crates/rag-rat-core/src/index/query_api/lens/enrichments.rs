@@ -3,12 +3,13 @@
 use std::collections::HashSet;
 use std::path::{Component, Path};
 
-use rusqlite::{Connection, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
 
 use crate::index::IndexDatabase;
 
 const COUPLING_LIMIT: u32 = 10;
+const PAPERTRAIL_LIMIT: u32 = 50;
 
 #[derive(Debug, Serialize)]
 pub struct LensFileCoupling {
@@ -45,6 +46,49 @@ pub struct LensFileMemory {
     pub verdict_direction: Option<String>,
     pub verdict_evidence: Option<String>,
     pub checked_against_commit: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LensFilePapertrail {
+    pub refs: Vec<LensPapertrailRef>,
+    pub decisions: Vec<LensDecisionRecord>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LensPapertrailRef {
+    pub tracker: String,
+    pub project: String,
+    pub item_key: String,
+    pub item_kind: String,
+    pub ref_kind: String,
+    pub source_kind: String,
+    pub source_text: String,
+    pub title: Option<String>,
+    pub url: Option<String>,
+    pub state_normalized: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LensDecisionRecord {
+    pub item_key: String,
+    pub title: Option<String>,
+    pub url: Option<String>,
+    pub root_issue: Option<String>,
+    pub root_cause: Option<String>,
+    pub decision_chosen: Option<String>,
+    pub outcome_summary: Option<String>,
+    pub outcome_status_model: String,
+    pub outcome_claim_verified: i64,
+    pub decision_provenance_verified: i64,
+    pub fix_edge_source: String,
+    pub line: Option<i64>,
+}
+
+struct ItemDisplay {
+    item_kind: String,
+    title: Option<String>,
+    url: Option<String>,
+    state_normalized: Option<String>,
 }
 
 #[derive(Debug)]
@@ -106,6 +150,122 @@ impl IndexDatabase {
         }
         Ok(LensFileMemories { memories })
     }
+
+    pub fn lens_file_papertrail(&self, path: &str) -> anyhow::Result<LensFilePapertrail> {
+        let conn = self.storage.connection();
+        let mut seen = HashSet::new();
+        let mut refs = Vec::new();
+        for reference in rag_rat_papertrail::refs_for_path(conn, path, PAPERTRAIL_LIMIT)? {
+            let tracker = reference.tracker.as_db_str().to_string();
+            let explicit_kind = reference.item_kind.map(|kind| kind.as_db_str());
+            let display = item_display(
+                conn,
+                &self.active_repo_id,
+                &tracker,
+                &reference.project,
+                &reference.item_key,
+                explicit_kind,
+            )?;
+            let key = (
+                tracker.clone(),
+                reference.project.clone(),
+                display.item_kind.clone(),
+                reference.item_key.clone(),
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            let url = display.url.or_else(|| {
+                (tracker == "github").then(|| {
+                    format!(
+                        "https://github.com/{}/issues/{}",
+                        reference.project, reference.item_key
+                    )
+                })
+            });
+            refs.push(LensPapertrailRef {
+                tracker,
+                project: reference.project,
+                item_key: reference.item_key,
+                item_kind: display.item_kind,
+                ref_kind: reference.ref_kind,
+                source_kind: reference.source_kind,
+                source_text: reference.source_text,
+                title: display.title,
+                url,
+                state_normalized: display.state_normalized,
+            });
+        }
+
+        let mut decisions = Vec::new();
+        for anchored in rag_rat_papertrail::records_for_path(
+            conn,
+            &self.active_repo_id,
+            path,
+            PAPERTRAIL_LIMIT as usize,
+        )? {
+            let record = anchored.record;
+            let display = item_display(
+                conn,
+                &self.active_repo_id,
+                &record.tracker,
+                &record.project,
+                &record.item_key,
+                Some(&record.item_kind),
+            )?;
+            decisions.push(LensDecisionRecord {
+                item_key: record.item_key,
+                title: display.title,
+                url: display.url,
+                root_issue: record.root_issue,
+                root_cause: record.root_cause,
+                decision_chosen: record.decision_chosen,
+                outcome_summary: record.outcome_summary,
+                // Keep the spike's field name while surfacing the mechanically resolved status.
+                outcome_status_model: record.outcome_status.as_db_str().to_string(),
+                outcome_claim_verified: i64::from(record.outcome_claim_verified),
+                decision_provenance_verified: i64::from(record.decision_provenance_verified),
+                fix_edge_source: record.fix_edge_source.as_db_str().to_string(),
+                line: anchored.line,
+            });
+        }
+        Ok(LensFilePapertrail { refs, decisions })
+    }
+}
+
+fn item_display(
+    conn: &Connection,
+    repo_id: &str,
+    tracker: &str,
+    project: &str,
+    item_key: &str,
+    explicit_kind: Option<&str>,
+) -> anyhow::Result<ItemDisplay> {
+    let row = conn
+        .query_row(
+            "SELECT item_kind, title, url, state_normalized
+             FROM papertrail_items
+             WHERE repo_id = ?1 AND tracker = ?2 AND project = ?3 AND item_key = ?4
+               AND (?5 IS NULL OR item_kind = ?5)
+             ORDER BY CASE item_kind WHEN 'issue' THEN 0 ELSE 1 END
+             LIMIT 1",
+            params![repo_id, tracker, project, item_key, explicit_kind],
+            |row| {
+                Ok(ItemDisplay {
+                    item_kind: row.get(0)?,
+                    title: row.get(1)?,
+                    url: row.get(2)?,
+                    state_normalized: row.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row.unwrap_or_else(|| ItemDisplay {
+        item_kind: explicit_kind.unwrap_or("issue").to_string(),
+        title: None,
+        url: None,
+        state_normalized: None,
+    }))
 }
 
 fn list_file_memory_rows(

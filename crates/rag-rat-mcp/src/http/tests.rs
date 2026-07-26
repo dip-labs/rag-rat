@@ -54,6 +54,7 @@ async fn new_routes_reject_missing_or_invalid_parameters() {
         "/api/file/graph?path=../secret.rs",
         "/api/file/coupling",
         "/api/file/memories?path=../secret.rs",
+        "/api/file/papertrail",
         "/api/symbol/callers",
         "/api/symbol/callees?qname=",
         "/api/chunk/text",
@@ -154,6 +155,8 @@ pub fn handle(req: Req) {
     assert_eq!(coupling, serde_json::json!({"coupling": []}));
     let memories = get_json(&app, "/api/file/memories?path=src/lib.rs").await;
     assert_eq!(memories, serde_json::json!({"memories": []}));
+    let papertrail = get_json(&app, "/api/file/papertrail?path=src/lib.rs").await;
+    assert_eq!(papertrail, serde_json::json!({"refs": [], "decisions": []}));
 
     let callers =
         get_json(&app, &format!("/api/symbol/callers?qname={target_qname}&limit=9999")).await;

@@ -79,13 +79,14 @@ pub use query_api::{
     DatabaseFileHealth, FindClonesOptions, FindClonesResult, FreelistReclaim,
     FreelistReclaimReport, GcReport, GlobalFtsStatus, GlobalStatus, ImportantSymbolsRequest,
     LensCallees, LensCallers, LensChunkText, LensCloneGraphCache, LensCloneGraphMeta,
-    LensClonePartner, LensCloneRefine, LensCloneRegion, LensCouplingPartner, LensDispatchDetail,
-    LensFileClones, LensFileCoupling, LensFileGraph, LensFileMemories, LensFileMemory,
-    LensFileSymbolGraph, LensFileSymbols, LensGraphCallerCounts, LensStatus, LensSymbol,
-    LensSymbolHop, LensVersion, MemoryCounts, MemoryKindCounts, OracleShaSnapshots,
-    PapertrailCursor, RepoContent, RepoFreshness, RepoPapertrail, RepoStatus, RoiFactors,
-    SearchRequest, SyncCatchUpReport, TextCloneMatch, WAL_CHECKPOINT_MIN_BYTES,
-    WalCheckpointReport, WorktreeOverlay, reclaim_freelist_at,
+    LensClonePartner, LensCloneRefine, LensCloneRegion, LensCouplingPartner, LensDecisionRecord,
+    LensDispatchDetail, LensFileClones, LensFileCoupling, LensFileGraph, LensFileMemories,
+    LensFileMemory, LensFilePapertrail, LensFileSymbolGraph, LensFileSymbols,
+    LensGraphCallerCounts, LensPapertrailRef, LensStatus, LensSymbol, LensSymbolHop, LensVersion,
+    MemoryCounts, MemoryKindCounts, OracleShaSnapshots, PapertrailCursor, RepoContent,
+    RepoFreshness, RepoPapertrail, RepoStatus, RoiFactors, SearchRequest, SyncCatchUpReport,
+    TextCloneMatch, WAL_CHECKPOINT_MIN_BYTES, WalCheckpointReport, WorktreeOverlay,
+    reclaim_freelist_at,
 };
 pub use schema::RegisteredRepo;
 pub(crate) use util::*;

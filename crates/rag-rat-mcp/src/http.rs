@@ -62,6 +62,7 @@ pub fn router(config: Config, options: ServeOptions) -> Router {
         .route("/api/file/graph", get(file_graph))
         .route("/api/file/coupling", get(file_coupling))
         .route("/api/file/memories", get(file_memories))
+        .route("/api/file/papertrail", get(file_papertrail))
         .route("/api/file/clones", get(file_clones))
         .route("/api/symbol/callers", get(symbol_callers))
         .route("/api/symbol/callees", get(symbol_callees))
@@ -163,6 +164,14 @@ async fn file_memories(
 ) -> Result<Json<rag_rat_core::index::LensFileMemories>, ApiError> {
     let path = required_path(query.path)?;
     run_db(state, move |db, _| Ok(db.lens_file_memories(&path)?)).await.map(Json)
+}
+
+async fn file_papertrail(
+    State(state): State<HttpState>,
+    Query(query): Query<FileQuery>,
+) -> Result<Json<rag_rat_core::index::LensFilePapertrail>, ApiError> {
+    let path = required_path(query.path)?;
+    run_db(state, move |db, _| Ok(db.lens_file_papertrail(&path)?)).await.map(Json)
 }
 
 async fn symbol_callers(

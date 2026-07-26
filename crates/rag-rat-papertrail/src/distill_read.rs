@@ -99,6 +99,14 @@ pub struct DriveByRecord {
     pub record: DistilledRecord,
 }
 
+/// A selected distilled record anchored to one current file. Symbol anchors carry their current
+/// display line; file anchors use `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathDistilledRecord {
+    pub record: DistilledRecord,
+    pub line: Option<i64>,
+}
+
 impl DriveByRecord {
     pub fn new(record: DistilledRecord) -> Self {
         Self { unreviewed: true, record }
@@ -195,6 +203,65 @@ pub fn records_for_symbol(
         // between the SELECT and this load could otherwise return a coalesced partner's record.
         if let Some(record) = load_record(conn, repo_id, &key)? {
             records.push(record);
+        }
+    }
+    Ok(records)
+}
+
+/// Distilled records selected for a current file, either through an exact file anchor or a symbol
+/// anchor whose logical-symbol member currently belongs to that file. Repo-scoped and newest first.
+pub fn records_for_path(
+    conn: &Connection,
+    repo_id: &str,
+    path: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<PathDistilledRecord>> {
+    if limit == 0 || !rag_rat_db::schema::table_exists(conn, "papertrail_distill")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "WITH requested AS MATERIALIZED (
+             SELECT id FROM files WHERE path = ?2
+         )
+         SELECT anchor.tracker, anchor.project, anchor.item_kind, anchor.item_key,
+                MIN(CASE WHEN anchor.anchor_kind = 'symbol' THEN symbol.start_line END) AS line
+         FROM papertrail_distill_anchors anchor
+         JOIN papertrail_distill record
+           ON record.repo_id = anchor.repo_id AND record.tracker = anchor.tracker
+          AND record.project = anchor.project AND record.item_kind = anchor.item_kind
+          AND record.item_key = anchor.item_key
+         LEFT JOIN logical_symbol_members member
+           ON anchor.anchor_kind = 'symbol'
+          AND anchor.logical_symbol_id = 'sym_' || format('%x', member.logical_symbol_id)
+         LEFT JOIN symbols symbol
+           ON symbol.id = member.symbol_id AND symbol.file_id IN (SELECT id FROM requested)
+         WHERE anchor.repo_id = ?1 AND anchor.selected = 1
+           AND EXISTS (SELECT 1 FROM requested)
+           AND (
+               (anchor.anchor_kind = 'file' AND anchor.file_path = ?2)
+               OR (anchor.anchor_kind = 'symbol' AND anchor.resolved = 1 AND symbol.id IS NOT NULL)
+           )
+         GROUP BY anchor.tracker, anchor.project, anchor.item_kind, anchor.item_key
+         ORDER BY MAX(record.distilled_at_ms) DESC, anchor.tracker, anchor.project,
+                  anchor.item_kind, anchor.item_key
+         LIMIT ?3",
+    )?;
+    let keys = stmt.query_map(params![repo_id, path, i64::try_from(limit)?], |row| {
+        Ok((
+            RecordKey {
+                tracker: row.get(0)?,
+                project: row.get(1)?,
+                item_kind: row.get(2)?,
+                item_key: row.get(3)?,
+            },
+            row.get::<_, Option<i64>>(4)?,
+        ))
+    })?;
+    let mut records = Vec::new();
+    for key in keys {
+        let (key, line) = key?;
+        if let Some(record) = load_record(conn, repo_id, &key)? {
+            records.push(PathDistilledRecord { record, line });
         }
     }
     Ok(records)
