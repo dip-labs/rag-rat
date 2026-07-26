@@ -31,10 +31,17 @@ pub struct LensTreemapFile {
 impl IndexDatabase {
     pub fn lens_treemap(&self) -> anyhow::Result<LensTreemap> {
         let conn = self.storage.connection();
-        let clone_generation = live_generation_row(conn)?
-            .filter(|row| row.normalizer_version == rag_rat_clones::NORM_VERSION)
-            .map(|row| row.generation)
-            .unwrap_or(-1);
+        // Under a linked-worktree overlay the clone graph is built in BASE scope and cannot be
+        // attributed to overlay files — fail closed exactly like `lens_file_clones` instead of
+        // leaking base-scope duplication metrics into the branch view.
+        let clone_generation = if self.active_scope_is_linked_overlay() {
+            -1
+        } else {
+            live_generation_row(conn)?
+                .filter(|row| row.normalizer_version == rag_rat_clones::NORM_VERSION)
+                .map(|row| row.generation)
+                .unwrap_or(-1)
+        };
         let clone_metrics = current_clone_metrics(conn, clone_generation)?;
         let mut stmt = conn.prepare(
             "WITH

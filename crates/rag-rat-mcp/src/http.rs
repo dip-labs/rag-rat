@@ -149,11 +149,14 @@ async fn authorize_and_apply_cors(
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.strip_prefix("Bearer "));
         if !supplied.is_some_and(|value| tokens_equal(value, expected)) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(ErrorResponse { error: "unauthorized".into() }),
-            )
-                .into_response();
+            // A disallowed-origin 403 above stays header-free; an ALLOWED origin must still see
+            // CORS headers on its 401 or the browser reports an opaque network error and the
+            // client cannot distinguish "re-prompt for token" from "server down".
+            let mut response =
+                (StatusCode::UNAUTHORIZED, Json(ErrorResponse { error: "unauthorized".into() }))
+                    .into_response();
+            apply_cors_headers(response.headers_mut(), allowed_origin);
+            return response;
         }
     }
     let mut response = next.run(request).await;
@@ -473,6 +476,18 @@ async fn run_db<T: Send + 'static>(
         },
         Some(Ok(Err(DbError::Unavailable(message)))) => Err(ApiError::Unavailable(message)),
         Some(Ok(Err(DbError::Internal(error)))) => {
+            // Expected editor-facing staleness (a chunk whose file was edited or deleted since
+            // the editor cached it) is a 404, not a server failure — editors hold stale chunk ids
+            // after every save, so a 500 + error log per cached id is pure noise.
+            if matches!(
+                error.downcast_ref::<rag_rat_core::index::IndexError>(),
+                Some(
+                    rag_rat_core::index::IndexError::Gone { .. }
+                        | rag_rat_core::index::IndexError::StaleChunk { .. }
+                )
+            ) {
+                return Err(ApiError::NotFound("chunk is stale or its file was deleted".into()));
+            }
             tracing::error!(target: "rag_rat_mcp::http", %error, "HTTP database read failed");
             Err(ApiError::Internal)
         },

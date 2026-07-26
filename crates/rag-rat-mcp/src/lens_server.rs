@@ -39,7 +39,7 @@ impl LensDiscovery {
         Self {
             schema: DISCOVERY_SCHEMA.to_string(),
             version: DISCOVERY_VERSION,
-            url: format!("http://{host}:{port}"),
+            url: format!("http://{address}"),
             host,
             port,
             pid: std::process::id(),
@@ -58,7 +58,7 @@ impl DiscoveryGuard {
     fn publish(path: PathBuf, discovery: &LensDiscovery) -> anyhow::Result<Self> {
         let mut contents = serde_json::to_vec_pretty(discovery)?;
         contents.push(b'\n');
-        write_atomic(&path, &contents, &discovery.ownership_token)?;
+        write_atomic(&path, &contents)?;
         Ok(Self { path, ownership_token: discovery.ownership_token.clone() })
     }
 }
@@ -189,7 +189,18 @@ pub async fn serve_standalone(
     .ok()
     .map(|identity| identity.repo_id);
     let discovery = LensDiscovery::new(listener.local_addr()?, repo_id, auth_token.clone());
-    let _discovery = DiscoveryGuard::publish(lens_discovery_path(&workspace_root), &discovery)?;
+    // Only loopback standalone serving publishes discovery: a non-loopback bind advertises an
+    // address the extension refuses to dial, and the file would carry the hosted bearer token
+    // into a workspace file it could be committed from.
+    let _discovery = if listener.local_addr()?.ip().is_loopback() {
+        Some(DiscoveryGuard::publish(lens_discovery_path(&workspace_root), &discovery)?)
+    } else {
+        eprintln!(
+            "non-loopback serve is plain HTTP — terminate TLS in a trusted reverse proxy; no \
+             workspace discovery file published"
+        );
+        None
+    };
     eprintln!("rag-rat serve listening on {}", discovery.url);
     let control = ServeControl::default();
     let options = ServeOptions {
@@ -259,14 +270,26 @@ fn origins_from_env() -> Vec<String> {
         .collect()
 }
 
-fn write_atomic(path: &Path, contents: &[u8], ownership_token: &str) -> anyhow::Result<()> {
+static TEMP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Atomically publish `contents` at `path` via a fully-synced sibling temp file + rename. The
+/// temp name must carry NO secret (the bearer token lives only in the file's contents): the
+/// parent dirs are world-listable under a default umask and crash residue must not leak it.
+fn write_atomic(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
     if let Some(parent) = parent {
         fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // The discovery dir holds a bearer credential file; keep it owner-only like the file.
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
     }
     let dir = parent.unwrap_or_else(|| Path::new("."));
     let file_name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
-    let temp = dir.join(format!(".{file_name}.{ownership_token}.tmp"));
+    let sequence = TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = dir.join(format!(".{file_name}.{}.{sequence}.tmp", std::process::id()));
 
     let write_result = (|| -> anyhow::Result<()> {
         let mut options = OpenOptions::new();
@@ -365,7 +388,7 @@ mod tests {
         );
         let mut successor_bytes = serde_json::to_vec(&successor).unwrap();
         successor_bytes.push(b'\n');
-        write_atomic(&path, &successor_bytes, &successor.ownership_token).unwrap();
+        write_atomic(&path, &successor_bytes).unwrap();
 
         drop(guard);
         let remaining: LensDiscovery = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();

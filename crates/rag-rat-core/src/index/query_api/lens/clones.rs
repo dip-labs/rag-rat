@@ -16,8 +16,8 @@ use serde::Serialize;
 
 use super::super::clones::precompute::{live_generation_row, precomputed_pairs_if_eligible};
 use super::super::clones::{
-    SymbolBag, THETA, bucket_edges_by_component, build_class, components_from_pairs,
-    load_scoped_baseline_bags, min_pairwise_cohesion, overlap,
+    CandidateCloneClass, SymbolBag, THETA, bucket_edges_by_component, build_class,
+    components_from_pairs, load_scoped_baseline_bags, min_pairwise_cohesion, overlap,
 };
 use crate::index::IndexDatabase;
 
@@ -232,6 +232,10 @@ impl IndexDatabase {
         // itself runs ONCE per component, not per subject.
         let mut coherent_by_component: HashMap<usize, Vec<Vec<i64>>> = HashMap::new();
         let mut refinements_by_class: HashMap<String, Option<LensCloneRefine>> = HashMap::new();
+        // Memoize the built class per coherent subclass: several in-file subjects share one
+        // subclass, and `build_class` re-runs per-member hydration + fan-in queries the lens
+        // never reads differently between subjects of the same class.
+        let mut built_by_subclass: HashMap<Vec<i64>, Option<CandidateCloneClass>> = HashMap::new();
         let mut hidden_keys = std::collections::HashSet::new();
         let mut regions: Vec<LensCloneRegion> = Vec::new();
         let mut hidden = 0usize;
@@ -255,10 +259,12 @@ impl IndexDatabase {
                         .then_with(|| b.cmp(a))
                 });
             let Some(subclass) = subject_subclass else { continue };
-            let mut built = match build_class(subclass, &by_id, conn, Some(symbol_id))? {
-                Some(b) => b,
-                None => continue,
+            let built = match built_by_subclass.entry(subclass.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) =>
+                    entry.insert(build_class(subclass, &by_id, conn, Some(symbol_id))?),
             };
+            let Some(built) = built.as_mut() else { continue };
             if built.body_token_len_medoid < min_tokens {
                 // Count hidden CLASSES, not member visits: several in-file
                 // subjects can share one low-token class. Filter BEFORE the
@@ -271,7 +277,7 @@ impl IndexDatabase {
             let refine = match refinements_by_class.get(&built.class_key) {
                 Some(cached) => cached.clone(),
                 None => {
-                    self.refine_class_from_cache(conn, subclass, &by_id, &mut built)?;
+                    self.refine_class_from_cache(conn, subclass, &by_id, built)?;
                     let refine = built.refined.then(|| LensCloneRefine {
                         template: built.template.clone().unwrap_or_default(),
                         variation_points: built

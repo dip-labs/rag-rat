@@ -103,6 +103,31 @@ async fn bearer_auth_and_exact_origin_are_enforced() {
 }
 
 #[tokio::test]
+async fn an_allowed_origin_sees_cors_headers_on_auth_failure() {
+    let (_root, config) = test_config();
+    let app = router(config, ServeOptions {
+        auth_token: Some("test-token".into()),
+        allowed_origins: vec!["https://lens.example".into()],
+        ..ServeOptions::default()
+    });
+    let response = app
+        .oneshot(
+            Request::get("/api/health")
+                .header(ORIGIN, "https://lens.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN),
+        Some(&HeaderValue::from_static("https://lens.example")),
+        "an allowed origin must read its own 401 instead of an opaque browser CORS error"
+    );
+}
+
+#[tokio::test]
 async fn events_emits_the_current_version_as_sse() {
     let (root, config) = test_config();
     fs::create_dir_all(root.join("src")).unwrap();
@@ -324,6 +349,7 @@ pub fn handle(req: Req) {
     assert_eq!(chunk["chunk_id"], chunk_id);
     assert!(chunk["text"].as_str().unwrap().contains("target(1)"));
     let missing = app
+        .clone()
         .oneshot(
             Request::get("/api/chunk/text?chunk_id=9223372036854775807")
                 .body(Body::empty())
@@ -333,6 +359,23 @@ pub fn handle(req: Req) {
         .unwrap();
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     assert_eq!(json_body(missing).await, serde_json::json!({"error": "unknown chunk_id"}));
+
+    // A chunk cached before an on-disk edit is expected editor-facing staleness, not a server
+    // failure — it must surface as 404 without an error log, never 500.
+    fs::write(root.join("src/lib.rs"), "pub fn replaced_entirely() {}\n").unwrap();
+    let stale = app
+        .oneshot(
+            Request::get(format!("/api/chunk/text?chunk_id={chunk_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::NOT_FOUND);
+    assert!(
+        json_body(stale).await["error"].as_str().unwrap().contains("stale"),
+        "stale chunk must report as a 404"
+    );
     let _ = fs::remove_dir_all(root);
 }
 
