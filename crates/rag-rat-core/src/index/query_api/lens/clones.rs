@@ -108,6 +108,12 @@ pub(crate) struct LensCloneGraphCacheEntry {
     pub(crate) data: Arc<LensCloneGraphData>,
 }
 
+/// Opaque cache shared by short-lived lens read connections. It contains only
+/// immutable graph data keyed by all scope and mutation inputs; SQLite handles
+/// never cross request or thread boundaries with it.
+#[derive(Debug, Default)]
+pub struct LensCloneGraphCache(pub(crate) std::sync::Mutex<Option<LensCloneGraphCacheEntry>>);
+
 // SymbolBag has no Debug impl; report shapes, not contents.
 impl std::fmt::Debug for LensCloneGraphCacheEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -128,6 +134,10 @@ pub(crate) struct LensCloneGraphData {
 }
 
 impl IndexDatabase {
+    pub fn set_lens_clone_graph_cache(&mut self, cache: Arc<LensCloneGraphCache>) {
+        self.lens_clone_graph_cache = cache;
+    }
+
     /// `/api/file/clones?path=&theta=&min_tokens=` composition.
     ///
     /// Classes whose medoid token length falls below `min_tokens` are same-shape
@@ -182,6 +192,7 @@ impl IndexDatabase {
         let data = {
             let mut cache = self
                 .lens_clone_graph_cache
+                .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match cache.as_ref() {

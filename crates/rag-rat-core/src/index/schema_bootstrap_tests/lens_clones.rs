@@ -71,7 +71,7 @@ fn lens_file_clones_serves_coherent_class_with_partners() {
         res_b.clone_regions[0].class_id, region.class_id,
         "class ids are stable across per-file requests"
     );
-    let cached_graph = db.lens_clone_graph_cache.lock().unwrap().as_ref().unwrap().data.clone();
+    let cached_graph = db.lens_clone_graph_cache.0.lock().unwrap().as_ref().unwrap().data.clone();
 
     // The unrelated function has no coherent class.
     let res_c = db.lens_file_clones("src/c.rs", 0.7, 0).unwrap();
@@ -81,7 +81,7 @@ fn lens_file_clones_serves_coherent_class_with_partners() {
     let res_h = db.lens_file_clones("src/a.rs", 0.7, 10_000).unwrap();
     assert!(res_h.clone_regions.is_empty());
     assert_eq!(res_h.clone_graph.hidden_low_value_classes, 1);
-    let filtered_graph = db.lens_clone_graph_cache.lock().unwrap().as_ref().unwrap().data.clone();
+    let filtered_graph = db.lens_clone_graph_cache.0.lock().unwrap().as_ref().unwrap().data.clone();
     assert!(
         std::sync::Arc::ptr_eq(&cached_graph, &filtered_graph),
         "min_tokens filters cached classes without rebuilding the repository graph"
@@ -89,7 +89,7 @@ fn lens_file_clones_serves_coherent_class_with_partners() {
 
     db.lens_file_clones("src/a.rs", 0.71, 0).unwrap();
     let changed_theta_graph =
-        db.lens_clone_graph_cache.lock().unwrap().as_ref().unwrap().data.clone();
+        db.lens_clone_graph_cache.0.lock().unwrap().as_ref().unwrap().data.clone();
     assert!(
         !std::sync::Arc::ptr_eq(&cached_graph, &changed_theta_graph),
         "theta changes invalidate the cached edge set"
@@ -101,7 +101,7 @@ fn lens_file_clones_serves_coherent_class_with_partners() {
 
     db.lens_file_clones("src/a.rs", 0.71, 0).unwrap();
     let graph_before_mutation =
-        db.lens_clone_graph_cache.lock().unwrap().as_ref().unwrap().data.clone();
+        db.lens_clone_graph_cache.0.lock().unwrap().as_ref().unwrap().data.clone();
     db.connection()
         .execute(
             "UPDATE clone_graph_generations SET delta_files_applied = delta_files_applied + 1 \
@@ -111,7 +111,7 @@ fn lens_file_clones_serves_coherent_class_with_partners() {
         .unwrap();
     db.lens_file_clones("src/a.rs", 0.71, 0).unwrap();
     let graph_after_mutation =
-        db.lens_clone_graph_cache.lock().unwrap().as_ref().unwrap().data.clone();
+        db.lens_clone_graph_cache.0.lock().unwrap().as_ref().unwrap().data.clone();
     assert!(
         !std::sync::Arc::ptr_eq(&graph_before_mutation, &graph_after_mutation),
         "in-place graph mutation epochs invalidate cached components"

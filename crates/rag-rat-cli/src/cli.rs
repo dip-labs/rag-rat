@@ -3,6 +3,7 @@
 //! the typed result. The global `--config` defaults to governing-path discovery and may appear
 //! before or after the subcommand.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -81,6 +82,9 @@ pub(crate) enum Command {
 
     /// Run the stdio MCP server.
     Mcp,
+
+    /// Serve the unauthenticated editor read API on a loopback interface.
+    Serve(ServeArgs),
 
     /// Inspect and re-anchor source-anchored repo memories.
     Memory(MemoryArgs),
@@ -169,6 +173,16 @@ pub(crate) struct RmArgs {
     /// Preview what would be deleted (per-table row counts) and exit without changing anything.
     #[arg(long)]
     pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ServeArgs {
+    /// Loopback address to bind. Non-loopback interfaces are rejected until authentication ships.
+    #[arg(long, default_value = "127.0.0.1")]
+    pub bind: IpAddr,
+    /// TCP port to bind. Use 0 to let the operating system choose an available port.
+    #[arg(long, default_value_t = 18120)]
+    pub port: u16,
 }
 
 #[derive(Debug, Args)]
@@ -912,6 +926,24 @@ mod tests {
                 assert_eq!(args.action, HookAction::Install);
             },
             other => panic!("expected hooks, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn serve_defaults_to_loopback_and_accepts_port_zero() {
+        let defaults = Cli::try_parse_from(["rag-rat", "serve"]).expect("parse");
+        match defaults.command {
+            Command::Serve(args) => {
+                assert!(args.bind.is_loopback());
+                assert_eq!(args.port, 18120);
+            },
+            other => panic!("expected serve, got {other:?}"),
+        }
+
+        let ephemeral = Cli::try_parse_from(["rag-rat", "serve", "--port", "0"]).expect("parse");
+        match ephemeral.command {
+            Command::Serve(args) => assert_eq!(args.port, 0),
+            other => panic!("expected serve, got {other:?}"),
         }
     }
 

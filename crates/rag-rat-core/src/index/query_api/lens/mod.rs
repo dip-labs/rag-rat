@@ -6,5 +6,7 @@
 //! `mod.rs` is the curated index; compositions live in cohesive siblings.
 
 pub(crate) mod clones;
+mod status;
 
-pub(crate) use clones::LensCloneGraphCacheEntry;
+pub use clones::LensCloneGraphCache;
+pub use status::{LensStatus, LensVersion};

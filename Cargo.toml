@@ -51,6 +51,7 @@ rag-rat-core = { version = "0.21.1", path = "crates/rag-rat-core", default-featu
 rag-rat-mcp = { version = "0.21.1", path = "crates/rag-rat-mcp", default-features = false }
 rag-rat-sync = { version = "0.21.1", path = "crates/rag-rat-sync", default-features = false }
 anyhow = "1.0"
+axum = "0.8"
 # ed25519 device-identity signing for the op-log's signed entry envelope (§C4 layer-1). Default
 # features (incl. `zeroize`, which zeroizes a `SigningKey`'s seed on drop) are kept; the `rand_core`
 # CSPRNG-keygen feature stays OFF — device keys derive deterministically from a seed via

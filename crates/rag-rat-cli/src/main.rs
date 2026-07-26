@@ -20,7 +20,7 @@ use rag_rat_core::index::IndexProgress;
 use rag_rat_core::search::lexical::SearchHit;
 pub(crate) use render::*;
 
-use crate::cli::{Cli, Command as Cmd, DoctorArgs};
+use crate::cli::{Cli, Command as Cmd, DoctorArgs, ServeArgs};
 
 mod agent_hook;
 mod init;
@@ -131,6 +131,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::ImportantSymbols(args) => important_symbols(&config, &args)?,
         Cmd::Clones(args) => clones(&config, &args)?,
         Cmd::ClonesFor(args) => clones_for(&config, &args)?,
+        Cmd::Serve(args) => serve_http(config, &args)?,
         Cmd::Memory(args) => memory(&config, &args)?,
         Cmd::Sync(args) => sync(&config, &args)?,
         Cmd::Dream(args) => dream(&config, &args)?,
@@ -452,6 +453,24 @@ fn run_mcp(explicit: Option<&str>, json: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn serve_http(config: Config, args: &ServeArgs) -> anyhow::Result<()> {
+    if !args.bind.is_loopback() {
+        anyhow::bail!(
+            "`rag-rat serve` is unauthenticated and only accepts loopback --bind addresses"
+        );
+    }
+    let address = std::net::SocketAddr::new(args.bind, args.port);
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(address).await?;
+        eprintln!("rag-rat serve listening on http://{}", listener.local_addr()?);
+        let app = rag_rat_mcp::http::router(config, rag_rat_mcp::http::ServeOptions::default());
+        rag_rat_mcp::http::serve(listener, app, tokio::signal::ctrl_c()).await?;
+        Ok(())
+    })
+}
+
 /// Run `doctor`, tolerating the ABSENCE of a config: with no `rag-rat.toml` at or above the cwd,
 /// report the machine-global store (`$XDG_DATA_HOME/rag-rat/rag-rat.sqlite`) instead of erroring —
 /// "no local config" is not "no data". `--vacuum` rewrites a specific repo's index, so it still
@@ -563,6 +582,7 @@ fn log_role(cmd: &Cmd) -> rag_rat_base::logging::Role {
     use rag_rat_base::logging::Role;
     match cmd {
         Cmd::Mcp => Role::Mcp,
+        Cmd::Serve(_) => Role::Cli("serve".to_string()),
         Cmd::Maintenance(args) if is_git_hook_trigger(args.trigger.as_deref()) => Role::Hook,
         Cmd::Maintenance(_) => Role::Cli("maintenance".to_string()),
         Cmd::Reconcile(_) => Role::Cli("reconcile".to_string()),

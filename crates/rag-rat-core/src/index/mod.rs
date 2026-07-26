@@ -78,11 +78,11 @@ pub use query_api::{
     CloneIneligibilityReason, CloneMember, CloneSymbolSelector, ClonesForSymbolResult,
     DatabaseFileHealth, FindClonesOptions, FindClonesResult, FreelistReclaim,
     FreelistReclaimReport, GcReport, GlobalFtsStatus, GlobalStatus, ImportantSymbolsRequest,
-    LensCloneGraphMeta, LensClonePartner, LensCloneRefine, LensCloneRegion, LensFileClones,
-    MemoryCounts, MemoryKindCounts, OracleShaSnapshots, PapertrailCursor, RepoContent,
-    RepoFreshness, RepoPapertrail, RepoStatus, RoiFactors, SearchRequest, SyncCatchUpReport,
-    TextCloneMatch, WAL_CHECKPOINT_MIN_BYTES, WalCheckpointReport, WorktreeOverlay,
-    reclaim_freelist_at,
+    LensCloneGraphCache, LensCloneGraphMeta, LensClonePartner, LensCloneRefine, LensCloneRegion,
+    LensFileClones, LensStatus, LensVersion, MemoryCounts, MemoryKindCounts, OracleShaSnapshots,
+    PapertrailCursor, RepoContent, RepoFreshness, RepoPapertrail, RepoStatus, RoiFactors,
+    SearchRequest, SyncCatchUpReport, TextCloneMatch, WAL_CHECKPOINT_MIN_BYTES,
+    WalCheckpointReport, WorktreeOverlay, reclaim_freelist_at,
 };
 pub use schema::RegisteredRepo;
 pub(crate) use util::*;
@@ -205,8 +205,7 @@ pub struct IndexDatabase {
     /// `/api/file/clones` path must not pay a repository-wide bag+edge scan
     /// per editor request. Interior mutability because the composition takes
     /// `&self`; a key mismatch (content moved or theta changed) rebuilds.
-    pub(crate) lens_clone_graph_cache:
-        std::sync::Mutex<Option<query_api::LensCloneGraphCacheEntry>>,
+    pub(crate) lens_clone_graph_cache: std::sync::Arc<query_api::LensCloneGraphCache>,
 }
 
 #[derive(Debug, Clone)]
