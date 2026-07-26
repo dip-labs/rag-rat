@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use rag_rat_base::config::{Config, ResolvedTarget, TargetKind};
 use rag_rat_base::language::Language;
+use rag_rat_query::memory::{RepoMemoryBindTarget, RepoMemoryCreate};
 use rusqlite::params;
 
 use super::hops::adapt_hops;
@@ -27,6 +28,8 @@ pub fn handle(req: Req) {
     }
 }
 "#;
+
+const OTHER_SOURCE: &str = "pub fn other() {}\n";
 
 #[test]
 fn file_compositions_are_ordered_and_batch_graph_signals() {
@@ -299,11 +302,170 @@ fn graph_compositions_exclude_edges_with_out_of_scope_endpoints() {
     );
 }
 
+#[test]
+fn file_enrichments_scope_memories_and_order_coupling() {
+    let (_temp, config) = indexed_config();
+    let db = IndexDatabase::open_config(&config).unwrap();
+    let conn = db.storage.connection();
+
+    let path_memory = crate::memory_write::create_memory(conn, RepoMemoryCreate {
+        kind: "Invariant".into(),
+        title: "Path memory".into(),
+        body: "Keep src/lib.rs stable".into(),
+        confidence: "high".into(),
+        created_by: Some("test".into()),
+        source: None,
+        payload_json: None,
+        tags: Vec::new(),
+        bind: RepoMemoryBindTarget {
+            path: Some("src/lib.rs".into()),
+            start_line: Some(5),
+            end_line: Some(5),
+            ..RepoMemoryBindTarget::default()
+        },
+    })
+    .unwrap()
+    .memory;
+    let dir_memory = crate::memory_write::create_memory(conn, RepoMemoryCreate {
+        kind: "Decision".into(),
+        title: "Source directory memory".into(),
+        body: "Applies throughout src".into(),
+        confidence: "medium".into(),
+        created_by: Some("test".into()),
+        source: None,
+        payload_json: None,
+        tags: Vec::new(),
+        bind: RepoMemoryBindTarget { dir: Some("src".into()), ..RepoMemoryBindTarget::default() },
+    })
+    .unwrap()
+    .memory;
+    crate::memory_write::create_memory(conn, RepoMemoryCreate {
+        kind: "Risk".into(),
+        title: "Other file memory".into(),
+        body: "Must not leak into lib.rs".into(),
+        confidence: "high".into(),
+        created_by: Some("test".into()),
+        source: None,
+        payload_json: None,
+        tags: Vec::new(),
+        bind: RepoMemoryBindTarget {
+            path: Some("src/other.rs".into()),
+            ..RepoMemoryBindTarget::default()
+        },
+    })
+    .unwrap();
+
+    let content_hash =
+        rag_rat_query::memory::evidence::note_content_hash(&path_memory.title, &path_memory.body);
+    conn.execute(
+        "INSERT INTO memory_summaries(
+             memory_id, repo_id, content_hash, summary, prompt_version, generated_at_ms
+         ) VALUES (?1, ?2, ?3, 'Compact path summary', ?4, 0)",
+        params![
+            path_memory.memory_id,
+            db.active_repo_id,
+            content_hash,
+            rag_rat_query::memory::evidence::COMPACT_PROMPT_VERSION
+        ],
+    )
+    .unwrap();
+    let inputs = rag_rat_query::memory::evidence::checked_inputs_hash(
+        conn,
+        &path_memory.memory_id,
+        &Some(db.active_repo_id.clone()),
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO memory_reality(
+             memory_id, repo_id, content_hash, verdict, direction, evidence_json,
+             checked_against_commit, checked_inputs_hash, prompt_version, checked_at_ms
+         ) VALUES (?1, ?2, ?3, 'diverged', 'code_ahead', '{\"line\":5}',
+                   '0123456789abcdef', ?4, ?5, 0)",
+        params![
+            path_memory.memory_id,
+            db.active_repo_id,
+            content_hash,
+            inputs,
+            rag_rat_query::memory::evidence::VERDICT_PROMPT_VERSION
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO memory_reality(
+             memory_id, repo_id, content_hash, verdict, direction, evidence_json,
+             checked_inputs_hash, prompt_version, checked_at_ms
+         ) VALUES (?1, ?2, ?3, 'current', 'aligned', '{}', 'stale-inputs', ?4, 0)",
+        params![
+            dir_memory.memory_id,
+            db.active_repo_id,
+            rag_rat_query::memory::evidence::note_content_hash(&dir_memory.title, &dir_memory.body),
+            rag_rat_query::memory::evidence::VERDICT_PROMPT_VERSION
+        ],
+    )
+    .unwrap();
+
+    let memories = db.lens_file_memories("src/lib.rs").unwrap().memories;
+    assert_eq!(memories.len(), 2);
+    assert_eq!(memories[0].title, "Path memory");
+    assert_eq!(memories[0].line, Some(5));
+    assert_eq!(memories[0].summary.as_deref(), Some("Compact path summary"));
+    assert_eq!(memories[0].verdict.as_deref(), Some("diverged"));
+    assert_eq!(memories[0].verdict_direction.as_deref(), Some("code_ahead"));
+    assert_eq!(memories[0].verdict_evidence.as_deref(), Some("{\"line\":5}"));
+    assert_eq!(memories[0].checked_against_commit.as_deref(), Some("0123456789abcdef"));
+    let dir = memories.iter().find(|memory| memory.title == "Source directory memory").unwrap();
+    assert_eq!(dir.binding_kind, "dir");
+    assert_eq!(dir.path.as_deref(), Some("src"));
+    assert_eq!(dir.verdict, None, "stale evidence must suppress structured verdict state");
+
+    for (hash, at_s, paths) in [
+        ("pair-1", 123, &["src/lib.rs", "src/other.rs"][..]),
+        ("pair-2", 122, &["src/lib.rs", "src/other.rs"][..]),
+        ("lib-only-pair", 121, &["src/lib.rs", "history-only.rs"][..]),
+        ("filler-1", 120, &["filler-a.rs", "filler-b.rs"][..]),
+        ("filler-2", 119, &["filler-c.rs", "filler-d.rs"][..]),
+    ] {
+        conn.execute(
+            "INSERT INTO git_commits(
+                 hash, author_name, author_email, authored_at_s, committed_at_s,
+                 subject, body, changed_file_count, repo_id
+             ) VALUES (?1, 'a', 'a@b', ?2, ?2, 's', '', 2, ?3)",
+            params![hash, at_s, db.active_repo_id],
+        )
+        .unwrap();
+        for path in paths {
+            conn.execute(
+                "INSERT INTO git_file_changes(
+                     commit_hash, path, additions, deletions, change_kind, repo_id
+                 ) VALUES (?1, ?2, 0, 0, 'modified', ?3)",
+                params![hash, path, db.active_repo_id],
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM git_change_couplings", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0,
+        "the read-only fallback must be exercised before the lazy table is materialized"
+    );
+    drop(db);
+    let db = IndexDatabase::try_open_config_read_only(&config).unwrap().expect("read-only index");
+    let coupling = db.lens_file_coupling("src/lib.rs").unwrap().coupling;
+    assert_eq!(coupling.len(), 1);
+    assert_eq!(coupling[0].path, "src/other.rs");
+    assert_eq!(coupling[0].co_changes, 2);
+    assert_eq!(coupling[0].my_changes, 3);
+    assert_eq!(coupling[0].confidence, 0.667);
+    assert_eq!(coupling[0].last_co_change_at_s, 123);
+}
+
 fn indexed_config() -> (tempfile::TempDir, Config) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_path_buf();
     fs::create_dir(root.join("src")).unwrap();
     fs::write(root.join("src/lib.rs"), SOURCE).unwrap();
+    fs::write(root.join("src/other.rs"), OTHER_SOURCE).unwrap();
     let mut config = Config::minimal_for_database(root.join("index.sqlite"), root);
     config.database_key_pinned = true;
     config.targets = vec![ResolvedTarget {

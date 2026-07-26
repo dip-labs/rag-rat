@@ -7,12 +7,14 @@
 
 mod chunks;
 pub(crate) mod clones;
+mod enrichments;
 mod files;
 mod hops;
 mod status;
 
 pub use chunks::LensChunkText;
 pub use clones::LensCloneGraphCache;
+pub use enrichments::{LensCouplingPartner, LensFileCoupling, LensFileMemories, LensFileMemory};
 pub use files::{
     LensDispatchDetail, LensFileGraph, LensFileSymbolGraph, LensFileSymbols, LensGraphCallerCounts,
     LensSymbol,

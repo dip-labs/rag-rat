@@ -89,6 +89,14 @@ struct PairAcc {
     last_at_s: i64,
 }
 
+pub(crate) struct CurrentCoupledFile {
+    pub other_path: String,
+    pub co_change_count: i64,
+    pub this_change_count: i64,
+    pub confidence: f64,
+    pub last_co_change_at_s: i64,
+}
+
 /// Recompute-if-stale gate: the `DerivedIndex` self-heal, mirroring `ensure_fts_fresh` /
 /// `cached_blame`. Cheap stamp SELECT, then a full recompute on mismatch. Idempotent — concurrent
 /// writers serialize on SQLite's write lock and last-writer-wins an identical result; readers see
@@ -115,6 +123,85 @@ fn coupling_stamp_value(conn: &Connection, repo_id: &str) -> anyhow::Result<Stri
 fn coupling_stamp_current(conn: &Connection, repo_id: &str) -> anyhow::Result<bool> {
     let stored = repo_meta(conn, repo_id, COUPLING_STAMP_META)?;
     Ok(stored.as_deref() == Some(coupling_stamp_value(conn, repo_id)?.as_str()))
+}
+
+/// Read current coupling data without requiring a write-capable connection. The persisted table is
+/// the fast path; when its lazy-derived stamp is stale, derive the same bounded history window in
+/// memory so read-only consumers never return cold or outdated rows.
+pub(crate) fn current_coupled_files_for_path(
+    conn: &Connection,
+    repo_id: &str,
+    path: &str,
+    limit: u32,
+) -> anyhow::Result<Vec<CurrentCoupledFile>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    if coupling_stamp_current(conn, repo_id)? {
+        return Ok(rag_rat_query::coupling::coupled_files_for_path(conn, repo_id, path, limit)?
+            .into_iter()
+            .map(|partner| CurrentCoupledFile {
+                other_path: partner.other_path,
+                co_change_count: partner.co_change_count,
+                this_change_count: partner.this_change_count,
+                confidence: partner.confidence,
+                last_co_change_at_s: partner.last_co_change_at_s,
+            })
+            .collect());
+    }
+
+    let window_commit_count = eligible_window_commit_count(conn, repo_id)?;
+    let (pairs, path_window_count, paths) = accumulate_window_pairs(conn, repo_id)?;
+    let Some(path_id) =
+        paths.iter().position(|candidate| candidate == path).and_then(|id| u32::try_from(id).ok())
+    else {
+        return Ok(Vec::new());
+    };
+    let this_change_count = path_window_count.get(&path_id).copied().unwrap_or(0);
+    let mut candidates = prune_pairs(pairs, &path_window_count, window_commit_count)
+        .into_iter()
+        .filter_map(|pair| {
+            let other_id = if pair.lo == path_id {
+                pair.hi
+            } else if pair.hi == path_id {
+                pair.lo
+            } else {
+                return None;
+            };
+            Some(CurrentCoupledFile {
+                other_path: paths[other_id as usize].clone(),
+                co_change_count: pair.count,
+                this_change_count,
+                confidence: if this_change_count > 0 {
+                    pair.count as f64 / this_change_count as f64
+                } else {
+                    0.0
+                },
+                last_co_change_at_s: pair.last_at_s,
+            })
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|a, b| {
+        b.confidence
+            .total_cmp(&a.confidence)
+            .then_with(|| b.co_change_count.cmp(&a.co_change_count))
+            .then_with(|| a.other_path.cmp(&b.other_path))
+    });
+
+    let mut partner_is_live =
+        conn.prepare("SELECT EXISTS(SELECT 1 FROM files WHERE path = ?1 AND generated = 0)")?;
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut current = Vec::with_capacity(limit.min(candidates.len()));
+    for candidate in candidates {
+        let exists: bool = partner_is_live.query_row([&candidate.other_path], |row| row.get(0))?;
+        if exists {
+            current.push(candidate);
+            if current.len() == limit {
+                break;
+            }
+        }
+    }
+    Ok(current)
 }
 
 /// Full recompute for one repo: read the window, accumulate pair + endpoint counts in memory, prune

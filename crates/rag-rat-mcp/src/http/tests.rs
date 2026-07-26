@@ -52,6 +52,8 @@ async fn new_routes_reject_missing_or_invalid_parameters() {
     for uri in [
         "/api/file/symbols",
         "/api/file/graph?path=../secret.rs",
+        "/api/file/coupling",
+        "/api/file/memories?path=../secret.rs",
         "/api/symbol/callers",
         "/api/symbol/callees?qname=",
         "/api/chunk/text",
@@ -147,6 +149,11 @@ pub fn handle(req: Req) {
     assert!(target["callers"]["dispatch"].as_u64().unwrap() >= 1);
     assert!(target["fan_in_score"].as_f64().unwrap() >= 2.0);
     assert!(target["dispatch"].as_array().unwrap().iter().any(|row| row["direction"] == "handled"));
+
+    let coupling = get_json(&app, "/api/file/coupling?path=src/lib.rs").await;
+    assert_eq!(coupling, serde_json::json!({"coupling": []}));
+    let memories = get_json(&app, "/api/file/memories?path=src/lib.rs").await;
+    assert_eq!(memories, serde_json::json!({"memories": []}));
 
     let callers =
         get_json(&app, &format!("/api/symbol/callers?qname={target_qname}&limit=9999")).await;
