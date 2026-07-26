@@ -6,9 +6,11 @@ use std::time::Duration;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use axum::response::IntoResponse;
+use futures_util::StreamExt;
 use rag_rat_base::config::{Config, ResolvedTarget, TargetKind};
 use rag_rat_base::language::Language;
 use rag_rat_core::IndexDatabase;
+use rag_rat_query::memory::{RepoMemoryBindTarget, RepoMemoryCreate};
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -27,6 +29,78 @@ async fn health_is_available_without_opening_the_database() {
         "unauthenticated loopback serving must not opt arbitrary browser origins into reading"
     );
     assert_eq!(json_body(response).await, serde_json::json!({"status": "ok"}));
+}
+
+#[tokio::test]
+async fn events_emits_the_current_version_as_sse() {
+    let (root, config) = test_config();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn current() {}\n").unwrap();
+    drop(IndexDatabase::rebuild(&config).unwrap());
+    let update_config = config.clone();
+
+    let response = router(config, ServeOptions::default())
+        .oneshot(Request::get("/api/events").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream"))
+    );
+    let mut body = response.into_body().into_data_stream();
+    let chunk = tokio::time::timeout(Duration::from_secs(5), body.next())
+        .await
+        .expect("initial version event timeout")
+        .expect("SSE body ended")
+        .expect("SSE body error");
+    let event = String::from_utf8(chunk.to_vec()).unwrap();
+    assert!(event.contains("event: version"), "{event}");
+    assert!(event.contains("\"generation\":"), "{event}");
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(2_500), body.next()).await.is_err(),
+        "an unchanged version must not emit a duplicate event"
+    );
+    let db = IndexDatabase::open_config(&update_config).unwrap();
+    db.memory_create(RepoMemoryCreate {
+        kind: "Invariant".into(),
+        title: "Refresh the lens".into(),
+        body: "A memory-only write must notify connected clients".into(),
+        confidence: "high".into(),
+        created_by: Some("test".into()),
+        source: None,
+        payload_json: None,
+        tags: Vec::new(),
+        bind: RepoMemoryBindTarget {
+            path: Some("src/lib.rs".into()),
+            ..RepoMemoryBindTarget::default()
+        },
+    })
+    .unwrap();
+    drop(db);
+    let memory_change = tokio::time::timeout(Duration::from_secs(5), body.next())
+        .await
+        .expect("memory change event timeout")
+        .expect("SSE body ended")
+        .expect("SSE body error");
+    let memory_change = String::from_utf8(memory_change.to_vec()).unwrap();
+    assert!(memory_change.contains("event: version"), "{memory_change}");
+
+    fs::write(root.join("src/lib.rs"), "pub fn changed() {}\n").unwrap();
+    drop(IndexDatabase::rebuild(&update_config).unwrap());
+    let changed = tokio::time::timeout(Duration::from_secs(5), body.next())
+        .await
+        .expect("changed version event timeout")
+        .expect("SSE body ended")
+        .expect("SSE body error");
+    let changed = String::from_utf8(changed.to_vec()).unwrap();
+    assert!(changed.contains("event: version"), "{changed}");
+    assert_ne!(changed, event, "a changed index emits a new version token");
+    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
@@ -221,6 +295,25 @@ async fn clones_uses_the_native_lens_composition() {
         .unwrap();
     assert_eq!(version.status(), StatusCode::OK);
     assert!(json_body(version).await["max_indexed_at_ms"].as_i64().unwrap() > 0);
+
+    let treemap = get_json(&app, "/api/treemap").await;
+    assert_eq!(treemap["files"].as_array().unwrap().len(), 2);
+    let first = &treemap["files"][0];
+    for field in [
+        "path",
+        "language",
+        "kind",
+        "loc",
+        "churn_commits",
+        "churn_lines",
+        "fan_in",
+        "fan_out",
+        "dup_partners",
+        "dup_max_similarity",
+        "memories",
+    ] {
+        assert!(first.get(field).is_some(), "missing treemap field {field}: {first}");
+    }
 
     let response = app
         .oneshot(

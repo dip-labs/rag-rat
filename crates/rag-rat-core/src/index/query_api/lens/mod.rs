@@ -11,6 +11,7 @@ mod enrichments;
 mod files;
 mod hops;
 mod status;
+mod treemap;
 
 pub use chunks::LensChunkText;
 pub use clones::LensCloneGraphCache;
@@ -24,6 +25,7 @@ pub use files::{
 };
 pub use hops::{LensCallees, LensCallers, LensSymbolHop};
 pub use status::{LensStatus, LensVersion};
+pub use treemap::{LensTreemap, LensTreemapFile};
 
 #[cfg(test)]
 mod tests;

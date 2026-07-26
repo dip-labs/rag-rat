@@ -21,7 +21,7 @@ pub struct LensStatus {
     pub counts: BTreeMap<&'static str, u64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LensVersion {
     pub generation: i64,
     pub max_indexed_at_ms: i64,

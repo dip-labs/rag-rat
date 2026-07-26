@@ -38,7 +38,7 @@ mod schedule;
 mod storage;
 
 pub(super) use build::make_edge;
-pub(crate) use read::precomputed_pairs_if_eligible;
+pub(crate) use read::{build_anchor_index, precomputed_pairs_if_eligible};
 pub(crate) use storage::live_generation_row;
 pub(super) use storage::{
     clone_df_epoch_exists, clone_df_epoch_serves, clone_generation_scope_clause, insert_edge_rows,

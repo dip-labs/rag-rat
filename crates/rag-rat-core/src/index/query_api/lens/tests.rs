@@ -417,6 +417,12 @@ fn file_enrichments_scope_memories_and_order_coupling() {
     assert_eq!(dir.binding_kind, "dir");
     assert_eq!(dir.path.as_deref(), Some("src"));
     assert_eq!(dir.verdict, None, "stale evidence must suppress structured verdict state");
+    let treemap = db.lens_treemap().unwrap().files;
+    let lib = treemap.iter().find(|file| file.path == "src/lib.rs").unwrap();
+    assert_eq!(lib.memories, 2, "path and directory memories must both count");
+    let other = treemap.iter().find(|file| file.path == "src/other.rs").unwrap();
+    assert_eq!(other.loc, 1, "chunk end_line is already one-based");
+    assert_eq!(other.memories, 2, "directory and direct memories must both count");
 
     for (hash, at_s, paths) in [
         ("pair-1", 123, &["src/lib.rs", "src/other.rs"][..]),
@@ -458,6 +464,70 @@ fn file_enrichments_scope_memories_and_order_coupling() {
     assert_eq!(coupling[0].my_changes, 3);
     assert_eq!(coupling[0].confidence, 0.667);
     assert_eq!(coupling[0].last_co_change_at_s, 123);
+}
+
+#[test]
+fn treemap_drops_clone_edges_with_stale_content_anchors() {
+    let (_temp, config) = indexed_config();
+    let db = IndexDatabase::open_config(&config).unwrap();
+    let conn = db.storage.connection();
+    let endpoint = |path: &str| {
+        conn.query_row(
+            "SELECT file.id, file.sha256, symbol.start_byte
+             FROM files file
+             JOIN symbols symbol ON symbol.file_id = file.id
+             WHERE file.path = ?1
+             ORDER BY symbol.start_byte LIMIT 1",
+            [path],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+        )
+        .unwrap()
+    };
+    let (_a_file_id, a_sha, a_start) = endpoint("src/lib.rs");
+    let (b_file_id, b_sha, b_start) = endpoint("src/other.rs");
+    conn.execute(
+        "INSERT INTO clone_graph_generations(
+             generation, status, theta_floor, normalizer_kind, normalizer_version,
+             source_revision, cursor_symbol_id, edges_written, started_at_ms, repo_id
+         ) VALUES (4242, 'Complete', 0.7, 'baseline', ?1, 'test', 0, 1, 0, ?2)",
+        params![rag_rat_clones::NORM_VERSION, db.active_repo_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO clone_edges(
+             build_generation, a_path, a_start_byte, a_file_sha,
+             b_path, b_start_byte, b_file_sha, overlap,
+             a_token_len, b_token_len, similarity, edge_source
+         ) VALUES (4242, 'src/lib.rs', ?1, ?2, 'src/other.rs', ?3, ?4,
+                   10, 10, 10, 1.0, 'struct_hash')",
+        params![a_start, a_sha, b_start, b_sha],
+    )
+    .unwrap();
+    db.set_repo_meta("clone_graph_live_generation", "4242").unwrap();
+
+    let before = db.lens_treemap().unwrap().files;
+    let lib = before.iter().find(|file| file.path == "src/lib.rs").unwrap();
+    assert_eq!(lib.dup_partners, 1);
+
+    conn.execute(
+        "UPDATE clone_graph_generations SET normalizer_version = ?1 WHERE generation = 4242",
+        [rag_rat_clones::NORM_VERSION + 1],
+    )
+    .unwrap();
+    let incompatible = db.lens_treemap().unwrap().files;
+    let lib = incompatible.iter().find(|file| file.path == "src/lib.rs").unwrap();
+    assert_eq!(lib.dup_partners, 0, "obsolete normalizer generations are ineligible");
+    conn.execute(
+        "UPDATE clone_graph_generations SET normalizer_version = ?1 WHERE generation = 4242",
+        [rag_rat_clones::NORM_VERSION],
+    )
+    .unwrap();
+
+    conn.execute("UPDATE main.files SET sha256 = 'edited' WHERE id = ?1", [b_file_id]).unwrap();
+    let after = db.lens_treemap().unwrap().files;
+    let lib = after.iter().find(|file| file.path == "src/lib.rs").unwrap();
+    assert_eq!(lib.dup_partners, 0);
+    assert_eq!(lib.dup_max_similarity, 0.0);
 }
 
 #[test]

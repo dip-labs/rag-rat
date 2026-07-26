@@ -1,12 +1,14 @@
 //! Shared HTTP router for editor-facing read APIs.
 
+use std::convert::Infallible;
 use std::future::{Future, IntoFuture};
 use std::path::{Component, Path};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -58,6 +60,8 @@ pub fn router(config: Config, options: ServeOptions) -> Router {
         .route("/api/health", get(health))
         .route("/api/status", get(status))
         .route("/api/version", get(version))
+        .route("/api/events", get(events))
+        .route("/api/treemap", get(treemap))
         .route("/api/file/symbols", get(file_symbols))
         .route("/api/file/graph", get(file_graph))
         .route("/api/file/coupling", get(file_coupling))
@@ -115,6 +119,66 @@ async fn version(
     State(state): State<HttpState>,
 ) -> Result<Json<rag_rat_core::index::LensVersion>, ApiError> {
     run_db(state, |db, _| Ok(db.lens_version()?)).await.map(Json)
+}
+
+async fn events(
+    State(state): State<HttpState>,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let stream = futures_util::stream::unfold(
+        (state, None::<(rag_rat_core::index::LensVersion, DatabaseStamp)>, interval),
+        |(state, mut last, mut interval)| async move {
+            loop {
+                interval.tick().await;
+                let Ok((version, stamp)) = run_db(state.clone(), |db, config| {
+                    Ok((db.lens_version()?, database_stamp(&config.database)))
+                })
+                .await
+                else {
+                    continue;
+                };
+                if last.as_ref() == Some(&(version.clone(), stamp.clone())) {
+                    continue;
+                }
+                let Ok(event) = Event::default().event("version").json_data(&version) else {
+                    continue;
+                };
+                last = Some((version, stamp));
+                return Some((Ok::<_, Infallible>(event), (state, last, interval)));
+            }
+        },
+    );
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(16)).text("hb"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DatabaseStamp {
+    database: Option<FileStamp>,
+    wal: Option<FileStamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+fn database_stamp(path: &Path) -> DatabaseStamp {
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    DatabaseStamp { database: file_stamp(path), wal: file_stamp(Path::new(&wal)) }
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = path.metadata().ok()?;
+    Some(FileStamp { len: metadata.len(), modified: metadata.modified().ok() })
+}
+
+async fn treemap(
+    State(state): State<HttpState>,
+) -> Result<Json<rag_rat_core::index::LensTreemap>, ApiError> {
+    run_db(state, |db, _| Ok(db.lens_treemap()?)).await.map(Json)
 }
 
 async fn file_clones(
