@@ -5123,6 +5123,7 @@ version = "0.21.1"
 dependencies = [
  "anyhow",
  "axum",
+ "getrandom 0.4.3",
  "libc",
  "rag-rat-base",
  "rag-rat-core",
