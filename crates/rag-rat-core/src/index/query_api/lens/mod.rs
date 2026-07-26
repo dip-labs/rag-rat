@@ -5,8 +5,20 @@
 //!
 //! `mod.rs` is the curated index; compositions live in cohesive siblings.
 
+mod chunks;
 pub(crate) mod clones;
+mod files;
+mod hops;
 mod status;
 
+pub use chunks::LensChunkText;
 pub use clones::LensCloneGraphCache;
+pub use files::{
+    LensDispatchDetail, LensFileGraph, LensFileSymbolGraph, LensFileSymbols, LensGraphCallerCounts,
+    LensSymbol,
+};
+pub use hops::{LensCallees, LensCallers, LensSymbolHop};
 pub use status::{LensStatus, LensVersion};
+
+#[cfg(test)]
+mod tests;

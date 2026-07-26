@@ -12,7 +12,7 @@ use rag_rat_core::IndexDatabase;
 use serde_json::Value;
 use tower::ServiceExt;
 
-use super::{HttpState, ServeOptions, router, run_db};
+use super::{HttpState, ServeOptions, hop_limit, router, run_db};
 
 #[tokio::test]
 async fn health_is_available_without_opening_the_database() {
@@ -43,6 +43,135 @@ async fn clones_rejects_invalid_theta_and_paths() {
             app.clone().oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
     }
+}
+
+#[tokio::test]
+async fn new_routes_reject_missing_or_invalid_parameters() {
+    let (_root, config) = test_config();
+    let app = router(config, ServeOptions::default());
+    for uri in [
+        "/api/file/symbols",
+        "/api/file/graph?path=../secret.rs",
+        "/api/symbol/callers",
+        "/api/symbol/callees?qname=",
+        "/api/chunk/text",
+        "/api/chunk/text?chunk_id=nope",
+        "/api/chunk/text?chunk_id=0",
+    ] {
+        let response =
+            app.clone().oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        assert!(json_body(response).await["error"].is_string(), "{uri}");
+    }
+    assert_eq!(hop_limit(None), 50);
+    assert_eq!(hop_limit(Some("invalid")), 50);
+    assert_eq!(hop_limit(Some("0")), 1);
+    assert_eq!(hop_limit(Some("-9")), 1);
+    assert_eq!(hop_limit(Some("9999")), 500);
+}
+
+#[tokio::test]
+async fn symbol_graph_hops_and_chunk_routes_preserve_spike_wrappers() {
+    let (root, config) = test_config();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"
+pub enum Req { Upsert { id: i64 } }
+pub fn target(_id: i64) {}
+pub fn caller() { target(1); }
+#[test]
+fn target_test() { target(2); }
+pub fn enqueue() { send(Req::Upsert { id: 3 }); }
+fn send(_req: Req) {}
+pub fn handle(req: Req) {
+    match req { Req::Upsert { id } => target(id) }
+}
+"#,
+    )
+    .unwrap();
+    let db = IndexDatabase::rebuild(&config).unwrap();
+    let target_qname = db
+        .symbols("target", None, 10)
+        .unwrap()
+        .into_iter()
+        .find(|hit| hit.name == "target")
+        .unwrap()
+        .qualified_name;
+    let caller_qname = db
+        .symbols("caller", None, 10)
+        .unwrap()
+        .into_iter()
+        .find(|hit| hit.name == "caller")
+        .unwrap()
+        .qualified_name;
+    let chunk_id = db
+        .search("caller", 10, false)
+        .unwrap()
+        .into_iter()
+        .find(|hit| hit.symbol_path.as_deref() == Some(caller_qname.as_str()))
+        .unwrap()
+        .chunk_id;
+    drop(db);
+
+    let app = router(config, ServeOptions::default());
+    let symbols = get_json(&app, "/api/file/symbols?path=src/lib.rs").await;
+    let symbol_rows = symbols["symbols"].as_array().unwrap();
+    assert!(symbol_rows.windows(2).all(|pair| {
+        pair[0]["start_line"].as_i64().unwrap() <= pair[1]["start_line"].as_i64().unwrap()
+    }));
+    let target = symbol_rows.iter().find(|row| row["name"] == "target").unwrap();
+    for field in [
+        "name",
+        "qname",
+        "kind",
+        "start_line",
+        "end_line",
+        "is_test",
+        "signature",
+        "fan_in",
+        "fan_out",
+    ] {
+        assert!(target.get(field).is_some(), "missing symbol field {field}: {target}");
+    }
+
+    let graph = get_json(&app, "/api/file/graph?path=src/lib.rs").await;
+    let target =
+        graph["symbols"].as_array().unwrap().iter().find(|row| row["name"] == "target").unwrap();
+    assert!(
+        target["callers"]["exact"].as_u64().unwrap()
+            + target["callers"]["syntactic"].as_u64().unwrap()
+            >= 3
+    );
+    assert!(target["callers"]["tests"].as_u64().unwrap() >= 1);
+    assert!(target["callers"]["dispatch"].as_u64().unwrap() >= 1);
+    assert!(target["fan_in_score"].as_f64().unwrap() >= 2.0);
+    assert!(target["dispatch"].as_array().unwrap().iter().any(|row| row["direction"] == "handled"));
+
+    let callers =
+        get_json(&app, &format!("/api/symbol/callers?qname={target_qname}&limit=9999")).await;
+    assert!(callers["callers"].as_array().unwrap().iter().any(|row| row["name"] == "caller"));
+    assert!(callers["callers"][0].get("id").is_none());
+    assert!(callers["callers"][0].get("source_file_id").is_none());
+
+    let callees =
+        get_json(&app, &format!("/api/symbol/callees?qname={caller_qname}&limit=invalid")).await;
+    assert!(callees["callees"].as_array().unwrap().iter().any(|row| row["name"] == "target"));
+
+    let chunk = get_json(&app, &format!("/api/chunk/text?chunk_id={chunk_id}")).await;
+    assert_eq!(chunk["chunk_id"], chunk_id);
+    assert!(chunk["text"].as_str().unwrap().contains("target(1)"));
+    let missing = app
+        .oneshot(
+            Request::get("/api/chunk/text?chunk_id=9223372036854775807")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(json_body(missing).await, serde_json::json!({"error": "unknown chunk_id"}));
+    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
@@ -124,6 +253,15 @@ async fn blocking_database_work_obeys_the_timeout() {
 async fn json_body(response: axum::response::Response) -> Value {
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn get_json(app: &axum::Router, uri: &str) -> Value {
+    let response =
+        app.clone().oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
+    let status = response.status();
+    let body = json_body(response).await;
+    assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    body
 }
 
 fn test_config() -> (PathBuf, Config) {

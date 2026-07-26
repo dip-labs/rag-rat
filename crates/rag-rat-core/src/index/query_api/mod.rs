@@ -51,7 +51,11 @@ pub use importance::ImportantSymbolsRequest;
 pub use lens::clones::{
     LensCloneGraphMeta, LensClonePartner, LensCloneRefine, LensCloneRegion, LensFileClones,
 };
-pub use lens::{LensCloneGraphCache, LensStatus, LensVersion};
+pub use lens::{
+    LensCallees, LensCallers, LensChunkText, LensCloneGraphCache, LensDispatchDetail,
+    LensFileGraph, LensFileSymbolGraph, LensFileSymbols, LensGraphCallerCounts, LensStatus,
+    LensSymbol, LensSymbolHop, LensVersion,
+};
 pub use memory::SyncCatchUpReport;
 pub use oracle_runs::OracleShaSnapshots;
 pub use search::SearchRequest;

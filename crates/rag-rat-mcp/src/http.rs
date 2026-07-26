@@ -21,6 +21,8 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_WORKERS: usize = 2;
 const DEFAULT_THETA: f64 = 0.7;
 const DEFAULT_MIN_TOKENS: i64 = 100;
+const DEFAULT_HOP_LIMIT: u32 = 50;
+const MAX_HOP_LIMIT: u32 = 500;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ServeOptions {
@@ -56,7 +58,12 @@ pub fn router(config: Config, options: ServeOptions) -> Router {
         .route("/api/health", get(health))
         .route("/api/status", get(status))
         .route("/api/version", get(version))
+        .route("/api/file/symbols", get(file_symbols))
+        .route("/api/file/graph", get(file_graph))
         .route("/api/file/clones", get(file_clones))
+        .route("/api/symbol/callers", get(symbol_callers))
+        .route("/api/symbol/callees", get(symbol_callees))
+        .route("/api/chunk/text", get(chunk_text))
         .with_state(state)
 }
 
@@ -122,6 +129,77 @@ async fn file_clones(
         return Err(ApiError::bad_query("`min_tokens` must be non-negative"));
     }
     run_db(state, move |db, _| Ok(db.lens_file_clones(&path, theta, min_tokens)?)).await.map(Json)
+}
+
+async fn file_symbols(
+    State(state): State<HttpState>,
+    Query(query): Query<FileQuery>,
+) -> Result<Json<rag_rat_core::index::LensFileSymbols>, ApiError> {
+    let path = required_path(query.path)?;
+    run_db(state, move |db, _| Ok(db.lens_file_symbols(&path)?)).await.map(Json)
+}
+
+async fn file_graph(
+    State(state): State<HttpState>,
+    Query(query): Query<FileQuery>,
+) -> Result<Json<rag_rat_core::index::LensFileGraph>, ApiError> {
+    let path = required_path(query.path)?;
+    run_db(state, move |db, _| Ok(db.lens_file_graph(&path)?)).await.map(Json)
+}
+
+async fn symbol_callers(
+    State(state): State<HttpState>,
+    Query(query): Query<SymbolHopQuery>,
+) -> Result<Json<rag_rat_core::index::LensCallers>, ApiError> {
+    let qname = required_qname(query.qname)?;
+    let limit = hop_limit(query.limit.as_deref());
+    run_db(state, move |db, _| Ok(db.lens_symbol_callers(&qname, limit)?)).await.map(Json)
+}
+
+async fn symbol_callees(
+    State(state): State<HttpState>,
+    Query(query): Query<SymbolHopQuery>,
+) -> Result<Json<rag_rat_core::index::LensCallees>, ApiError> {
+    let qname = required_qname(query.qname)?;
+    let limit = hop_limit(query.limit.as_deref());
+    run_db(state, move |db, _| Ok(db.lens_symbol_callees(&qname, limit)?)).await.map(Json)
+}
+
+async fn chunk_text(
+    State(state): State<HttpState>,
+    Query(query): Query<ChunkTextQuery>,
+) -> Result<Json<rag_rat_core::index::LensChunkText>, ApiError> {
+    let raw =
+        query.chunk_id.ok_or_else(|| ApiError::bad_query("missing query parameter `chunk_id`"))?;
+    let chunk_id = raw
+        .parse::<i64>()
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| ApiError::bad_query("`chunk_id` must be a positive integer"))?;
+    run_db(state, move |db, _| Ok(db.lens_chunk_text(chunk_id)?))
+        .await?
+        .map(Json)
+        .ok_or_else(|| ApiError::NotFound("unknown chunk_id".into()))
+}
+
+fn required_path(path: Option<String>) -> Result<String, ApiError> {
+    let path = path.ok_or_else(|| ApiError::bad_query("missing query parameter `path`"))?;
+    validate_relative_path(&path)?;
+    Ok(path)
+}
+
+fn required_qname(qname: Option<String>) -> Result<String, ApiError> {
+    let qname = qname.ok_or_else(|| ApiError::bad_query("missing query parameter `qname`"))?;
+    if qname.is_empty() {
+        return Err(ApiError::bad_query("`qname` must not be empty"));
+    }
+    Ok(qname)
+}
+
+fn hop_limit(raw: Option<&str>) -> u32 {
+    raw.and_then(|value| value.parse::<i64>().ok())
+        .map(|value| value.clamp(i64::from(1), i64::from(MAX_HOP_LIMIT)) as u32)
+        .unwrap_or(DEFAULT_HOP_LIMIT)
 }
 
 fn validate_relative_path(raw: &str) -> Result<(), ApiError> {
@@ -197,6 +275,7 @@ impl From<anyhow::Error> for DbError {
 #[derive(Debug)]
 enum ApiError {
     BadQuery(String),
+    NotFound(String),
     Unavailable(String),
     Timeout,
     Internal,
@@ -212,6 +291,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
             Self::BadQuery(message) => (StatusCode::BAD_REQUEST, message),
+            Self::NotFound(message) => (StatusCode::NOT_FOUND, message),
             Self::Unavailable(message) => (StatusCode::SERVICE_UNAVAILABLE, message),
             Self::Timeout => (StatusCode::GATEWAY_TIMEOUT, "database request timed out".into()),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal server error".into()),
@@ -225,6 +305,22 @@ struct FileClonesQuery {
     path: Option<String>,
     theta: Option<f64>,
     min_tokens: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SymbolHopQuery {
+    qname: Option<String>,
+    limit: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChunkTextQuery {
+    chunk_id: Option<String>,
 }
 
 #[derive(Serialize)]

@@ -1,0 +1,319 @@
+use std::fs;
+use std::path::PathBuf;
+
+use rag_rat_base::config::{Config, ResolvedTarget, TargetKind};
+use rag_rat_base::language::Language;
+use rusqlite::params;
+
+use super::hops::adapt_hops;
+use crate::index::IndexDatabase;
+
+const SOURCE: &str = r#"
+pub enum Req { Upsert { id: i64 } }
+
+pub fn target(_id: i64) {}
+
+pub fn caller() { target(1); }
+
+#[test]
+fn target_test() { target(2); }
+
+pub fn enqueue() { send(Req::Upsert { id: 3 }); }
+fn send(_req: Req) {}
+
+pub fn handle(req: Req) {
+    match req {
+        Req::Upsert { id } => target(id),
+    }
+}
+"#;
+
+#[test]
+fn file_compositions_are_ordered_and_batch_graph_signals() {
+    let (_temp, config) = indexed_config();
+    let db = IndexDatabase::try_open_config_read_only(&config).unwrap().expect("read-only index");
+
+    let symbols = db.lens_file_symbols("src/lib.rs").unwrap().symbols;
+    assert!(symbols.windows(2).all(|pair| pair[0].start_line <= pair[1].start_line));
+    let target = symbols.iter().find(|symbol| symbol.name == "target").unwrap();
+    assert!(target.qname.as_deref().is_some_and(|name| name.ends_with("::target")));
+    assert!(target.signature.as_deref().is_some_and(|value| value.contains("target")));
+    assert!(target.fan_in >= 3, "target graph counts: {target:?}");
+
+    let graph = db.lens_file_graph("src/lib.rs").unwrap().symbols;
+    assert!(graph.windows(2).all(|pair| pair[0].start_line <= pair[1].start_line));
+    let target = graph.iter().find(|symbol| symbol.name == "target").unwrap();
+    assert!(
+        target.callers.exact + target.callers.syntactic >= 3,
+        "confidence counts: {:?}",
+        target.callers
+    );
+    assert!(target.callers.tests >= 1, "test counts: {:?}", target.callers);
+    assert!(target.callers.dispatch >= 1, "dispatch counts: {:?}", target.callers);
+    assert!(target.fan_in_score >= 2.0);
+    assert!(target.dispatch.iter().any(|detail| {
+        detail.direction == "handled"
+            && detail.variant.as_deref() == Some("Req::Upsert")
+            && detail.other_name.as_deref() == Some("enqueue")
+    }));
+}
+
+#[test]
+fn hops_and_chunk_text_keep_stable_compatibility_fields_on_read_only_open() {
+    let (_temp, config) = indexed_config();
+    let db = IndexDatabase::try_open_config_read_only(&config).unwrap().expect("read-only index");
+    let write_error = db
+        .storage
+        .connection()
+        .execute("DELETE FROM chunks WHERE id = -1", [])
+        .expect_err("read-only open must reject writes");
+    assert!(write_error.to_string().contains("readonly"), "{write_error}");
+
+    let target_qname = db
+        .lens_file_symbols("src/lib.rs")
+        .unwrap()
+        .symbols
+        .into_iter()
+        .find(|symbol| symbol.name == "target")
+        .and_then(|symbol| symbol.qname)
+        .unwrap();
+    let callers = db.lens_symbol_callers(&target_qname, 50).unwrap();
+    assert!(callers.callers.iter().any(|hop| hop.name == "caller"));
+    let wire = serde_json::to_value(&callers).unwrap();
+    let first = wire["callers"].as_array().unwrap().first().unwrap();
+    assert!(first.get("id").is_none());
+    assert!(first.get("sid").is_none());
+    assert!(first.get("source_file_id").is_none());
+
+    let caller_qname = db
+        .lens_file_symbols("src/lib.rs")
+        .unwrap()
+        .symbols
+        .into_iter()
+        .find(|symbol| symbol.name == "caller")
+        .and_then(|symbol| symbol.qname)
+        .unwrap();
+    assert!(
+        db.lens_symbol_callees(&caller_qname, 50)
+            .unwrap()
+            .callees
+            .iter()
+            .any(|hop| hop.name == "target")
+    );
+
+    let chunk_id: i64 = db
+        .storage
+        .connection()
+        .query_row(
+            "SELECT chunks.id FROM chunks JOIN files ON files.id = chunks.file_id
+             WHERE files.path = 'src/lib.rs' AND chunks.symbol_path = ?1",
+            [caller_qname],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let chunk = db.lens_chunk_text(chunk_id).unwrap().unwrap();
+    assert_eq!(chunk.chunk_id, chunk_id);
+    assert!(chunk.text.contains("target(1)"));
+    assert!(db.lens_chunk_text(i64::MAX).unwrap().is_none());
+}
+
+#[test]
+fn graph_compositions_exclude_edges_with_out_of_scope_endpoints() {
+    let (_temp, config) = indexed_config();
+    let db = IndexDatabase::open_config(&config).unwrap();
+    let conn = db.storage.connection();
+    let (target_id, target_qname): (i64, String) = conn
+        .query_row(
+            "SELECT s.id, ns.value FROM symbols s
+             JOIN files ON files.id = s.file_id
+             JOIN name_strings ns ON ns.id = s.qualified_name_id
+             WHERE s.name = 'target'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let (caller_id, caller_file_id, caller_qname): (i64, i64, String) = conn
+        .query_row(
+            "SELECT s.id, s.file_id, ns.value FROM symbols s
+             JOIN files ON files.id = s.file_id
+             JOIN name_strings ns ON ns.id = s.qualified_name_id
+             WHERE s.name = 'caller'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    let before_symbols = db.lens_file_symbols("src/lib.rs").unwrap().symbols;
+    let before_target = before_symbols.iter().find(|symbol| symbol.name == "target").unwrap();
+    let before_caller = before_symbols.iter().find(|symbol| symbol.name == "caller").unwrap();
+    let before_target_fan_in = before_target.fan_in;
+    let before_caller_fan_out = before_caller.fan_out;
+    let before_dispatch = db
+        .lens_file_graph("src/lib.rs")
+        .unwrap()
+        .symbols
+        .into_iter()
+        .find(|symbol| symbol.name == "target")
+        .unwrap()
+        .callers
+        .dispatch;
+
+    conn.execute(
+        "INSERT INTO main.files(
+             path, language, kind, sha256, modified_at_ms, indexed_at_ms,
+             commit_sha, worktree_id, repo_id, generation
+         ) VALUES ('dead.rs', 'rust', 'source', 'dead-sha', 0, 0, 'dead-commit', '', ?1, ?2)",
+        params![db.active_repo_id, db.active_generation],
+    )
+    .unwrap();
+    let dead_file_id = conn.last_insert_rowid();
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO name_strings(value) VALUES ('dead::caller');
+         INSERT OR IGNORE INTO name_strings(value) VALUES ('dead::target');",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO symbols(
+             file_id, language, name, qualified_name_id, kind,
+             start_byte, end_byte, start_line, end_line
+         ) VALUES (
+             ?1, 'rust', 'dead_caller',
+             (SELECT id FROM name_strings WHERE value = 'dead::caller'),
+             'function', 0, 10, 1, 1
+         )",
+        [dead_file_id],
+    )
+    .unwrap();
+    let dead_caller_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO symbols(
+             file_id, language, name, qualified_name_id, kind,
+             start_byte, end_byte, start_line, end_line
+         ) VALUES (
+             ?1, 'rust', 'dead_target',
+             (SELECT id FROM name_strings WHERE value = 'dead::target'),
+             'function', 11, 20, 2, 2
+         )",
+        [dead_file_id],
+    )
+    .unwrap();
+    let dead_target_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO edges(
+             source_file_id, from_symbol_id, to_symbol_id, to_name,
+             edge_kind, confidence, resolution, source_start_line
+         ) VALUES (?1, ?2, ?3, 'target', 'calls_name', 'Exact', 'exact', 1)",
+        params![dead_file_id, dead_caller_id, target_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO edges(
+             source_file_id, from_symbol_id, to_symbol_id, to_name,
+             edge_kind, confidence, resolution, source_start_line
+         ) VALUES (?1, ?2, ?3, 'dead_target', 'calls_name', 'Exact', 'exact', 1)",
+        params![caller_file_id, caller_id, dead_target_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO edges(
+             source_file_id, from_symbol_id, to_symbol_id, to_name, evidence,
+             edge_kind, confidence, resolution, source_start_line
+         ) VALUES (
+             ?1, ?2, ?3, 'target', 'Dead::Variant',
+             'dispatches', 'Exact', 'dispatch', 1
+         )",
+        params![dead_file_id, dead_caller_id, target_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO edges(
+             source_file_id, from_symbol_id, to_name, target_qualified_name,
+             edge_kind, confidence, resolution, source_start_line
+         ) VALUES (
+             ?1, ?2, 'missing', 'crate::missing',
+             'calls_name', 'NameOnly', 'unresolved', 1
+         )",
+        params![caller_file_id, caller_id],
+    )
+    .unwrap();
+    let unresolved_edge_id =
+        conn.query_row("SELECT MAX(id) FROM edges_data", [], |row| row.get::<_, i64>(0)).unwrap();
+
+    let compiler_hop = rag_rat_query::graph::GraphHop {
+        edge_id: unresolved_edge_id,
+        from_symbol: Some(caller_qname.clone()),
+        to_symbol: Some(target_qname.clone()),
+        edge_kind: "calls_name".into(),
+        confidence: "compiler".into(),
+        edge_confidence: "name_only".into(),
+        target: Some("missing".into()),
+        target_qualified_name: Some(target_qname.clone()),
+        evidence: None,
+        receiver_hint: None,
+        resolution: "exact".into(),
+        resolution_reason: Some("scip:test@1".into()),
+        resolved_external: None,
+        verified_target_symbol: true,
+        shown_by_default: true,
+        callsite: Some(rag_rat_query::graph::Callsite {
+            path: "src/lib.rs".into(),
+            line: 1,
+            span: [1, 1],
+        }),
+        importance: None,
+    };
+    let adapted = adapt_hops(conn, vec![compiler_hop], false).unwrap();
+    assert_eq!(adapted.len(), 1);
+    assert_eq!(adapted[0].name, "target");
+    assert_eq!(adapted[0].qname.as_deref(), Some(target_qname.as_str()));
+
+    let symbols = db.lens_file_symbols("src/lib.rs").unwrap().symbols;
+    let target = symbols.iter().find(|symbol| symbol.name == "target").unwrap();
+    let caller = symbols.iter().find(|symbol| symbol.name == "caller").unwrap();
+    assert_eq!(target.fan_in, before_target_fan_in);
+    assert_eq!(caller.fan_out, before_caller_fan_out);
+    let graph_target = db
+        .lens_file_graph("src/lib.rs")
+        .unwrap()
+        .symbols
+        .into_iter()
+        .find(|symbol| symbol.name == "target")
+        .unwrap();
+    assert_eq!(graph_target.callers.dispatch, before_dispatch);
+    assert!(graph_target.dispatch.iter().all(|detail| {
+        detail.variant.as_deref() != Some("Dead::Variant")
+            && detail.other_name.as_deref() != Some("dead_caller")
+    }));
+    assert!(
+        db.lens_symbol_callers(&target_qname, 50)
+            .unwrap()
+            .callers
+            .iter()
+            .all(|hop| hop.name != "dead_caller")
+    );
+    assert!(
+        db.lens_symbol_callees(&caller_qname, 50).unwrap().callees.iter().all(|hop| hop
+            .qname
+            .as_deref()
+            != Some("crate::missing")
+            && hop.name != "dead_target")
+    );
+}
+
+fn indexed_config() -> (tempfile::TempDir, Config) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), SOURCE).unwrap();
+    let mut config = Config::minimal_for_database(root.join("index.sqlite"), root);
+    config.database_key_pinned = true;
+    config.targets = vec![ResolvedTarget {
+        name: "rust".into(),
+        language: Language::Rust,
+        directories: vec![PathBuf::from("src")],
+        include: vec!["**/*.rs".into()],
+        exclude: Vec::new(),
+        kind: TargetKind::Source,
+    }];
+    drop(IndexDatabase::rebuild(&config).unwrap());
+    (temp, config)
+}
