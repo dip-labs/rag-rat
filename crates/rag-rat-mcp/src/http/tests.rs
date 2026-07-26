@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
-use axum::http::{Request, StatusCode};
+use axum::http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, AUTHORIZATION, ORIGIN};
+use axum::http::{HeaderValue, Request, StatusCode};
 use axum::response::IntoResponse;
 use futures_util::StreamExt;
 use rag_rat_base::config::{Config, ResolvedTarget, TargetKind};
@@ -14,7 +15,31 @@ use rag_rat_query::memory::{RepoMemoryBindTarget, RepoMemoryCreate};
 use serde_json::Value;
 use tower::ServiceExt;
 
-use super::{HttpState, ServeOptions, hop_limit, router, run_db};
+use super::{HttpState, ServeControl, ServeOptions, hop_limit, router, run_db, serve};
+
+#[tokio::test]
+async fn serve_control_observes_a_stop_that_precedes_the_waiter() {
+    let control = ServeControl::default();
+    control.stop();
+    tokio::time::timeout(Duration::from_millis(100), control.stopped())
+        .await
+        .expect("a pre-triggered stop must not lose its notification");
+}
+
+#[tokio::test]
+async fn non_loopback_serving_requires_authentication() {
+    let (_root, config) = test_config();
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let error = serve(
+        listener,
+        config,
+        ServeOptions::default(),
+        std::future::pending::<std::io::Result<()>>(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+}
 
 #[tokio::test]
 async fn health_is_available_without_opening_the_database() {
@@ -32,6 +57,52 @@ async fn health_is_available_without_opening_the_database() {
 }
 
 #[tokio::test]
+async fn bearer_auth_and_exact_origin_are_enforced() {
+    let (_root, config) = test_config();
+    let app = router(config, ServeOptions {
+        auth_token: Some("test-token".into()),
+        allowed_origins: vec!["https://lens.example".into()],
+        ..ServeOptions::default()
+    });
+
+    let unauthorized = app
+        .clone()
+        .oneshot(Request::get("/api/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let forbidden = app
+        .clone()
+        .oneshot(
+            Request::get("/api/health")
+                .header(AUTHORIZATION, "Bearer test-token")
+                .header(ORIGIN, "https://attacker.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    let allowed = app
+        .oneshot(
+            Request::get("/api/health")
+                .header(AUTHORIZATION, "Bearer test-token")
+                .header(ORIGIN, "https://lens.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(
+        allowed.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN),
+        Some(&HeaderValue::from_static("https://lens.example"))
+    );
+}
+
+#[tokio::test]
 async fn events_emits_the_current_version_as_sse() {
     let (root, config) = test_config();
     fs::create_dir_all(root.join("src")).unwrap();
@@ -39,10 +110,12 @@ async fn events_emits_the_current_version_as_sse() {
     drop(IndexDatabase::rebuild(&config).unwrap());
     let update_config = config.clone();
 
-    let response = router(config, ServeOptions::default())
-        .oneshot(Request::get("/api/events").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let control = ServeControl::default();
+    let response =
+        router(config, ServeOptions { control: control.clone(), ..ServeOptions::default() })
+            .oneshot(Request::get("/api/events").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(
         response
@@ -100,6 +173,11 @@ async fn events_emits_the_current_version_as_sse() {
     let changed = String::from_utf8(changed.to_vec()).unwrap();
     assert!(changed.contains("event: version"), "{changed}");
     assert_ne!(changed, event, "a changed index emits a new version token");
+    control.stop();
+    let end = tokio::time::timeout(Duration::from_millis(100), body.next())
+        .await
+        .expect("SSE shutdown must not wait for the polling interval");
+    assert!(end.is_none(), "SSE body must end when serving stops");
     let _ = fs::remove_dir_all(root);
 }
 
@@ -336,7 +414,11 @@ async fn blocking_database_work_obeys_the_timeout() {
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(root.join("src/a.rs"), "pub fn a() {}\n").unwrap();
     drop(IndexDatabase::rebuild(&config).unwrap());
-    let options = ServeOptions { timeout: Duration::from_millis(10), blocking_workers: 1 };
+    let options = ServeOptions {
+        timeout: Duration::from_millis(10),
+        blocking_workers: 1,
+        ..ServeOptions::default()
+    };
     let state = HttpState {
         config,
         options,

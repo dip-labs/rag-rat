@@ -591,10 +591,10 @@ pub fn socket_lock_path(base_dir: &Path, worktree_root: &Path) -> PathBuf {
 /// Election lock for the editor lens HTTP server. It lives beside the database, not under the
 /// disposable workspace discovery directory, so deleting `.rag-rat/` cannot unlink a held lock
 /// and elect a second server for the same worktree.
-pub fn lens_server_lock_path_for(config: &Config) -> PathBuf {
+pub fn lens_server_lock_path_for(config: &Config, worktree_root: &Path) -> PathBuf {
     let base =
         config.database.parent().map(Path::to_path_buf).unwrap_or_else(|| config.root.clone());
-    base.join("locks").join(format!("{}.lens.lock", worktree_hash(&config.root)))
+    base.join("locks").join(format!("{}.lens.lock", worktree_hash(worktree_root)))
 }
 
 /// Where the elected listener binds. Prefers a `sockets/` sibling of `locks/` under the shared

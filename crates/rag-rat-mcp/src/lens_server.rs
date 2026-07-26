@@ -1,6 +1,7 @@
-//! Active-MCP embedding for the loopback lens HTTP server.
+//! Elected Lens HTTP server lifecycle for active MCP and standalone serving.
 
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
+use std::future::Future;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::RangeInclusive;
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-use crate::http::{self, ServeOptions};
+use crate::http::{self, ServeControl, ServeOptions};
 
 const DISCOVERY_SCHEMA: &str = "rag-rat-lens-discovery";
 const DISCOVERY_VERSION: u32 = 1;
@@ -32,8 +33,9 @@ struct LensDiscovery {
 }
 
 impl LensDiscovery {
-    fn new(port: u16, repo_id: Option<String>, ownership_token: String) -> Self {
-        let host = Ipv4Addr::LOCALHOST.to_string();
+    fn new(address: SocketAddr, repo_id: Option<String>, ownership_token: String) -> Self {
+        let host = address.ip().to_string();
+        let port = address.port();
         Self {
             schema: DISCOVERY_SCHEMA.to_string(),
             version: DISCOVERY_VERSION,
@@ -73,36 +75,66 @@ impl Drop for DiscoveryGuard {
     }
 }
 
-pub(crate) fn spawn(config: Config) -> JoinHandle<()> {
-    tokio::spawn(async move {
+pub struct LensServerHandle {
+    control: ServeControl,
+    _task: JoinHandle<()>,
+}
+
+impl Drop for LensServerHandle {
+    fn drop(&mut self) {
+        self.control.stop();
+    }
+}
+
+pub(crate) fn spawn(config: Config) -> Option<LensServerHandle> {
+    if std::env::var_os("RAG_RAT_NO_LENS").is_some() {
+        return None;
+    }
+    let control = ServeControl::default();
+    let task_control = control.clone();
+    let task = tokio::spawn(async move {
         loop {
-            if let Err(error) = run(config.clone()).await {
+            if task_control.is_stopping() {
+                return;
+            }
+            if let Err(error) = run(config.clone(), task_control.clone()).await {
                 tracing::warn!(
                     target: "rag_rat_mcp::lens_server",
                     %error,
                     "lens HTTP server unavailable; retrying while MCP continues"
                 );
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                tokio::select! {
+                    () = task_control.stopped() => return,
+                    () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+                }
             }
         }
-    })
+    });
+    Some(LensServerHandle { control, _task: task })
 }
 
-async fn run(config: Config) -> anyhow::Result<()> {
-    run_on_ports(config, LENS_PORTS).await
+async fn run(config: Config, control: ServeControl) -> anyhow::Result<()> {
+    run_on_ports(config, LENS_PORTS, control).await
 }
 
-async fn run_on_ports(config: Config, ports: impl IntoIterator<Item = u16>) -> anyhow::Result<()> {
-    let lock_path = rag_rat_base::locks::lens_server_lock_path_for(&config);
+async fn run_on_ports(
+    config: Config,
+    ports: impl IntoIterator<Item = u16>,
+    control: ServeControl,
+) -> anyhow::Result<()> {
+    let workspace_root = workspace_root(&config);
+    let lock_path = rag_rat_base::locks::lens_server_lock_path_for(&config, &workspace_root);
     let _election_lock = loop {
         if let Some(lock) = FileLock::try_acquire(&lock_path)? {
             break lock;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        tokio::select! {
+            () = control.stopped() => return Ok(()),
+            () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {},
+        }
     };
 
     let listener = bind_first_free(ports).await?;
-    let port = listener.local_addr()?.port();
     let ownership_token = ownership_token()?;
     let repo_id = rag_rat_base::repo_identity::resolve_repo_identity(
         &config.root,
@@ -110,8 +142,8 @@ async fn run_on_ports(config: Config, ports: impl IntoIterator<Item = u16>) -> a
     )
     .ok()
     .map(|identity| identity.repo_id);
-    let discovery = LensDiscovery::new(port, repo_id, ownership_token);
-    let discovery_path = lens_discovery_path(&config);
+    let discovery = LensDiscovery::new(listener.local_addr()?, repo_id, ownership_token.clone());
+    let discovery_path = lens_discovery_path(&workspace_root);
     let _discovery = DiscoveryGuard::publish(discovery_path.clone(), &discovery)
         .with_context(|| format!("publishing lens discovery at {}", discovery_path.display()))?;
 
@@ -121,21 +153,62 @@ async fn run_on_ports(config: Config, ports: impl IntoIterator<Item = u16>) -> a
         discovery = %discovery_path.display(),
         "lens HTTP server listening"
     );
-    http::serve(
-        listener,
-        http::router(config, ServeOptions::default()),
-        std::future::pending::<std::io::Result<()>>(),
-    )
+    let origins = origins_from_env();
+    let options = ServeOptions {
+        workspace_root: Some(workspace_root),
+        auth_token: Some(ownership_token),
+        allowed_origins: origins,
+        control: control.clone(),
+        ..ServeOptions::default()
+    };
+    let shutdown_control = control.clone();
+    http::serve(listener, config, options, async move {
+        shutdown_control.stopped().await;
+        Ok(())
+    })
     .await
     .context("serving lens HTTP API")
 }
 
-fn lens_runtime_dir(config: &Config) -> PathBuf {
-    config.root.join(".rag-rat").join("sockets")
+pub async fn serve_standalone(
+    config: Config,
+    workspace_root: PathBuf,
+    address: SocketAddr,
+    auth_token: String,
+    allowed_origins: Vec<String>,
+    shutdown: impl Future<Output = std::io::Result<()>> + Send + 'static,
+) -> anyhow::Result<()> {
+    let lock_path = rag_rat_base::locks::lens_server_lock_path_for(&config, &workspace_root);
+    let _election_lock = FileLock::try_acquire(&lock_path)?
+        .ok_or_else(|| anyhow::anyhow!("a lens server already owns this worktree"))?;
+    let listener = TcpListener::bind(address).await?;
+    let repo_id = rag_rat_base::repo_identity::resolve_repo_identity(
+        &config.root,
+        config.repo_id_override.as_deref(),
+    )
+    .ok()
+    .map(|identity| identity.repo_id);
+    let discovery = LensDiscovery::new(listener.local_addr()?, repo_id, auth_token.clone());
+    let _discovery = DiscoveryGuard::publish(lens_discovery_path(&workspace_root), &discovery)?;
+    eprintln!("rag-rat serve listening on {}", discovery.url);
+    let control = ServeControl::default();
+    let options = ServeOptions {
+        workspace_root: Some(workspace_root),
+        auth_token: Some(auth_token),
+        allowed_origins,
+        control: control.clone(),
+        ..ServeOptions::default()
+    };
+    http::serve(listener, config, options, shutdown).await?;
+    Ok(())
 }
 
-fn lens_discovery_path(config: &Config) -> PathBuf {
-    lens_runtime_dir(config).join("lens.json")
+fn lens_runtime_dir(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(".rag-rat").join("sockets")
+}
+
+fn lens_discovery_path(workspace_root: &Path) -> PathBuf {
+    lens_runtime_dir(workspace_root).join("lens.json")
 }
 
 async fn bind_first_free(ports: impl IntoIterator<Item = u16>) -> anyhow::Result<TcpListener> {
@@ -147,13 +220,15 @@ async fn bind_first_free(ports: impl IntoIterator<Item = u16>) -> anyhow::Result
             Err(error) => last_error = Some(error),
         }
     }
-    Err(last_error
-        .map(anyhow::Error::from)
-        .unwrap_or_else(|| anyhow::anyhow!("no lens ports configured")))
-    .context("binding a loopback lens port in 18120..18129")
+    TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .map_err(|error| {
+            last_error.map(anyhow::Error::from).unwrap_or_else(|| anyhow::Error::from(error))
+        })
+        .context("binding a loopback lens port")
 }
 
-fn ownership_token() -> anyhow::Result<String> {
+pub fn ownership_token() -> anyhow::Result<String> {
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes)
         .map_err(|error| anyhow::anyhow!("generating lens ownership token: {error}"))?;
@@ -163,6 +238,25 @@ fn ownership_token() -> anyhow::Result<String> {
         let _ = write!(token, "{byte:02x}");
     }
     Ok(token)
+}
+
+fn workspace_root(config: &Config) -> PathBuf {
+    config.source_root_reanchored_from.clone().unwrap_or_else(|| config.root.clone())
+}
+
+fn origins_from_env() -> Vec<String> {
+    std::env::var("RAG_RAT_LENS_ORIGINS")
+        .ok()
+        .into_iter()
+        .flat_map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 fn write_atomic(path: &Path, contents: &[u8], ownership_token: &str) -> anyhow::Result<()> {
@@ -175,7 +269,14 @@ fn write_atomic(path: &Path, contents: &[u8], ownership_token: &str) -> anyhow::
     let temp = dir.join(format!(".{file_name}.{ownership_token}.tmp"));
 
     let write_result = (|| -> anyhow::Result<()> {
-        let mut file = File::create(&temp)?;
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
         file.write_all(contents)?;
         file.sync_all()?;
         Ok(())
@@ -219,13 +320,22 @@ mod tests {
     fn discovery_serializes_and_publishes_atomically() {
         let root = temp_dir();
         let path = root.join("sockets/lens.json");
-        let discovery = LensDiscovery::new(18120, Some("repo-1".into()), "owner-1".into());
+        let discovery = LensDiscovery::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18120),
+            Some("repo-1".into()),
+            "owner-1".into(),
+        );
         let guard = DiscoveryGuard::publish(path.clone(), &discovery).unwrap();
 
         let decoded: LensDiscovery = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(decoded, discovery);
         assert_eq!(decoded.schema, DISCOVERY_SCHEMA);
         assert_eq!(decoded.version, DISCOVERY_VERSION);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         let residue: Vec<_> = fs::read_dir(path.parent().unwrap())
             .unwrap()
             .filter_map(Result::ok)
@@ -242,9 +352,17 @@ mod tests {
     fn cleanup_only_removes_discovery_owned_by_the_guard() {
         let root = temp_dir();
         let path = root.join("lens.json");
-        let predecessor = LensDiscovery::new(18120, None, "predecessor".into());
+        let predecessor = LensDiscovery::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18120),
+            None,
+            "predecessor".into(),
+        );
         let guard = DiscoveryGuard::publish(path.clone(), &predecessor).unwrap();
-        let successor = LensDiscovery::new(18121, None, "successor".into());
+        let successor = LensDiscovery::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18121),
+            None,
+            "successor".into(),
+        );
         let mut successor_bytes = serde_json::to_vec(&successor).unwrap();
         successor_bytes.push(b'\n');
         write_atomic(&path, &successor_bytes, &successor.ownership_token).unwrap();
@@ -304,8 +422,9 @@ mod tests {
         let port = available.local_addr().unwrap().port();
         drop(available);
 
-        let task = tokio::spawn(run_on_ports(config.clone(), [port]));
-        let path = lens_discovery_path(&config);
+        let control = ServeControl::default();
+        let task = tokio::spawn(run_on_ports(config.clone(), [port], control));
+        let path = lens_discovery_path(&root);
         for _ in 0..100 {
             if path.is_file() {
                 break;
@@ -320,7 +439,7 @@ mod tests {
         let _ = task.await;
         assert!(!path.exists(), "aborting the active task must clean up its discovery");
         assert!(
-            FileLock::try_acquire(&rag_rat_base::locks::lens_server_lock_path_for(&config))
+            FileLock::try_acquire(&rag_rat_base::locks::lens_server_lock_path_for(&config, &root))
                 .unwrap()
                 .is_some(),
             "aborting the active task must release its election lock"

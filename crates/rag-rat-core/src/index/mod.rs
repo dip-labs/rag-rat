@@ -212,6 +212,21 @@ pub struct IndexDatabase {
     pub(crate) lens_clone_graph_cache: std::sync::Arc<query_api::LensCloneGraphCache>,
 }
 
+/// Narrow cancellation capability for a query running on an [`IndexDatabase`] connection.
+pub struct DatabaseInterruptHandle(rusqlite::InterruptHandle);
+
+impl DatabaseInterruptHandle {
+    pub fn interrupt(&self) {
+        self.0.interrupt();
+    }
+}
+
+impl IndexDatabase {
+    pub fn interrupt_handle(&self) -> DatabaseInterruptHandle {
+        DatabaseInterruptHandle(self.storage.connection().get_interrupt_handle())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum IndexProgress {
     Started {

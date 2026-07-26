@@ -119,3 +119,49 @@ fn lens_file_clones_serves_coherent_class_with_partners() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn lens_clone_graph_is_explicitly_unavailable_for_a_linked_overlay() {
+    let main = unique_temp_root();
+    let _ = fs::remove_dir_all(&main);
+    fs::create_dir_all(main.join("src")).unwrap();
+    fs::write(main.join("src/base.rs"), "pub fn tiny() -> i32 { 0 }\n").unwrap();
+    init_git_repo(&main);
+    run_git(&main, &["add", "."]);
+    run_git(&main, &["commit", "-q", "-m", "base"]);
+    let config = source_config(main.clone(), Language::Rust);
+    let mut db = IndexDatabase::rebuild(&config).unwrap();
+    db.precompute_clone_graph(None).unwrap();
+
+    let linked = unique_temp_root();
+    let _ = fs::remove_dir_all(&linked);
+    run_git(&main, &["worktree", "add", "-q", "-b", "lens-overlay", linked.to_str().unwrap()]);
+    fs::write(
+        linked.join("src/overlay.rs"),
+        "pub fn overlay(db: Db) -> i32 { let value = db.get(1); validate(value); value + 1 }\n",
+    )
+    .unwrap();
+    db.index_worktree_overlay(&config, &linked, &mut |_| {}).unwrap();
+
+    let overlay_chunk_id: i64 = db
+        .connection()
+        .query_row(
+            "SELECT chunk.id FROM chunks chunk
+             JOIN files file ON file.id = chunk.file_id
+             WHERE file.path = 'src/overlay.rs' LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let overlay_chunk = db.lens_chunk_text(overlay_chunk_id).unwrap().unwrap();
+    assert!(overlay_chunk.text.contains("pub fn overlay"));
+
+    let result = db.lens_file_clones("src/overlay.rs", 0.7, 0).unwrap();
+    assert!(!result.clone_graph.eligible);
+    assert_eq!(result.clone_graph.unavailable_reason, Some("linked_worktree_overlay"));
+    let wire = serde_json::to_value(result).unwrap();
+    assert_eq!(wire["clone_graph"]["unavailable_reason"], "linked_worktree_overlay");
+
+    let _ = fs::remove_dir_all(&main);
+    let _ = fs::remove_dir_all(&linked);
+}

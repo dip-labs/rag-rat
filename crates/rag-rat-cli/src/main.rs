@@ -454,21 +454,54 @@ fn run_mcp(explicit: Option<&str>, json: bool) -> anyhow::Result<()> {
 }
 
 fn serve_http(config: Config, args: &ServeArgs) -> anyhow::Result<()> {
-    if !args.bind.is_loopback() {
+    if !args.bind.is_loopback() && (args.token_env.is_none() || args.allow_origin.is_empty()) {
         anyhow::bail!(
-            "`rag-rat serve` is unauthenticated and only accepts loopback --bind addresses"
+            "non-loopback `rag-rat serve` requires --token-env and at least one --allow-origin"
         );
     }
+    let token = match args.token_env.as_deref() {
+        Some(name) => std::env::var(name)
+            .map_err(|_| anyhow::anyhow!("--token-env variable `{name}` is missing"))?
+            .trim()
+            .to_string(),
+        None => rag_rat_mcp::lens_server::ownership_token()?,
+    };
+    anyhow::ensure!(!token.is_empty(), "lens bearer token must not be empty");
+    drop(IndexDatabase::open_config(&config)?);
+    let _watcher = rag_rat_core::watch::Watcher::spawn(config.clone());
+    let workspace_root =
+        config.source_root_reanchored_from.clone().unwrap_or_else(|| config.root.clone());
     let address = std::net::SocketAddr::new(args.bind, args.port);
+    let allowed_origins = args.allow_origin.clone();
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(address).await?;
-        eprintln!("rag-rat serve listening on http://{}", listener.local_addr()?);
-        let app = rag_rat_mcp::http::router(config, rag_rat_mcp::http::ServeOptions::default());
-        rag_rat_mcp::http::serve(listener, app, tokio::signal::ctrl_c()).await?;
-        Ok(())
+        rag_rat_mcp::lens_server::serve_standalone(
+            config,
+            workspace_root,
+            address,
+            token,
+            allowed_origins,
+            shutdown_signal(),
+        )
+        .await
     })
+}
+
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
 }
 
 /// Run `doctor`, tolerating the ABSENCE of a config: with no `rag-rat.toml` at or above the cwd,

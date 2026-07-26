@@ -4,10 +4,16 @@ use std::convert::Infallible;
 use std::future::{Future, IntoFuture};
 use std::path::{Component, Path};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::extract::{Query, Request, State};
+use axum::http::header::{
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+    AUTHORIZATION, ORIGIN, VARY,
+};
+use axum::http::{HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -26,15 +32,53 @@ const DEFAULT_MIN_TOKENS: i64 = 100;
 const DEFAULT_HOP_LIMIT: u32 = 50;
 const MAX_HOP_LIMIT: u32 = 500;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ServeOptions {
     pub timeout: Duration,
     pub blocking_workers: usize,
+    pub workspace_root: Option<std::path::PathBuf>,
+    pub auth_token: Option<String>,
+    pub allowed_origins: Vec<String>,
+    pub control: ServeControl,
 }
 
 impl Default for ServeOptions {
     fn default() -> Self {
-        Self { timeout: DEFAULT_TIMEOUT, blocking_workers: DEFAULT_WORKERS }
+        Self {
+            timeout: DEFAULT_TIMEOUT,
+            blocking_workers: DEFAULT_WORKERS,
+            workspace_root: None,
+            auth_token: None,
+            allowed_origins: Vec::new(),
+            control: ServeControl::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ServeControl {
+    stopping: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl ServeControl {
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub async fn stopped(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
     }
 }
 
@@ -71,21 +115,87 @@ pub fn router(config: Config, options: ServeOptions) -> Router {
         .route("/api/symbol/callers", get(symbol_callers))
         .route("/api/symbol/callees", get(symbol_callees))
         .route("/api/chunk/text", get(chunk_text))
+        .layer(middleware::from_fn_with_state(state.clone(), authorize_and_apply_cors))
         .with_state(state)
+}
+
+async fn authorize_and_apply_cors(
+    State(state): State<HttpState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let origin = request.headers().get(ORIGIN).cloned();
+    let allowed_origin = origin.as_ref().filter(|origin| {
+        origin.to_str().ok().is_some_and(|value| {
+            state.options.allowed_origins.iter().any(|allowed| allowed == value)
+        })
+    });
+    if origin.is_some() && allowed_origin.is_none() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse { error: "origin is not allowed".into() }),
+        )
+            .into_response();
+    }
+    if request.method() == Method::OPTIONS {
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        apply_cors_headers(response.headers_mut(), allowed_origin);
+        return response;
+    }
+    if let Some(expected) = state.options.auth_token.as_deref() {
+        let supplied = request
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "));
+        if !supplied.is_some_and(|value| tokens_equal(value, expected)) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(ErrorResponse { error: "unauthorized".into() }),
+            )
+                .into_response();
+        }
+    }
+    let mut response = next.run(request).await;
+    apply_cors_headers(response.headers_mut(), allowed_origin);
+    response
+}
+
+fn apply_cors_headers(headers: &mut axum::http::HeaderMap, origin: Option<&HeaderValue>) {
+    let Some(origin) = origin else { return };
+    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+    headers.insert(ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, OPTIONS"));
+    headers.insert(
+        ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("authorization, content-type"),
+    );
+    headers.insert(VARY, HeaderValue::from_static("Origin"));
+}
+
+fn tokens_equal(actual: &str, expected: &str) -> bool {
+    if actual.len() != expected.len() {
+        return false;
+    }
+    actual.bytes().zip(expected.bytes()).fold(0_u8, |diff, (a, b)| diff | (a ^ b)) == 0
 }
 
 /// Serve a pre-built shared router on an already-bound listener.
 pub async fn serve(
     listener: TcpListener,
-    app: Router,
+    config: Config,
+    options: ServeOptions,
     shutdown: impl Future<Output = std::io::Result<()>> + Send + 'static,
 ) -> std::io::Result<()> {
-    if !listener.local_addr()?.ip().is_loopback() {
+    if !listener.local_addr()?.ip().is_loopback()
+        && options.auth_token.as_deref().is_none_or(str::is_empty)
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "unauthenticated HTTP serving requires a loopback listener",
+            "non-loopback HTTP serving requires bearer authentication",
         ));
     }
+    let control = options.control.clone();
+    let app = router(config, options);
     let (trigger, graceful) = tokio::sync::oneshot::channel();
     let server = axum::serve(listener, app)
         .with_graceful_shutdown(async {
@@ -97,6 +207,7 @@ pub async fn serve(
         result = &mut server => result,
         result = shutdown => {
             result?;
+            control.stop();
             let _ = trigger.send(());
             tokio::time::timeout(Duration::from_secs(5), server)
                 .await
@@ -123,56 +234,42 @@ async fn version(
 
 async fn events(
     State(state): State<HttpState>,
-) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let initial = run_db(state.clone(), |db, _| Ok(db.lens_version()?)).await?;
     let mut interval = tokio::time::interval(Duration::from_secs(2));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let stream = futures_util::stream::unfold(
-        (state, None::<(rag_rat_core::index::LensVersion, DatabaseStamp)>, interval),
-        |(state, mut last, mut interval)| async move {
+        (state, Some(initial), true, interval),
+        |(state, mut last, emit_initial, mut interval)| async move {
             loop {
-                interval.tick().await;
-                let Ok((version, stamp)) = run_db(state.clone(), |db, config| {
-                    Ok((db.lens_version()?, database_stamp(&config.database)))
-                })
-                .await
-                else {
-                    continue;
-                };
-                if last.as_ref() == Some(&(version.clone(), stamp.clone())) {
-                    continue;
+                if state.options.control.is_stopping() {
+                    return None;
                 }
+                let version = if emit_initial {
+                    last.clone().expect("initial version is present")
+                } else {
+                    tokio::select! {
+                        () = state.options.control.stopped() => return None,
+                        _ = interval.tick() => {},
+                    }
+                    let Ok(version) = run_db(state.clone(), |db, _| Ok(db.lens_version()?)).await
+                    else {
+                        continue;
+                    };
+                    if last.as_ref() == Some(&version) {
+                        continue;
+                    }
+                    version
+                };
                 let Ok(event) = Event::default().event("version").json_data(&version) else {
                     continue;
                 };
-                last = Some((version, stamp));
-                return Some((Ok::<_, Infallible>(event), (state, last, interval)));
+                last = Some(version);
+                return Some((Ok::<_, Infallible>(event), (state, last, false, interval)));
             }
         },
     );
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(16)).text("hb"))
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct DatabaseStamp {
-    database: Option<FileStamp>,
-    wal: Option<FileStamp>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileStamp {
-    len: u64,
-    modified: Option<SystemTime>,
-}
-
-fn database_stamp(path: &Path) -> DatabaseStamp {
-    let mut wal = path.as_os_str().to_os_string();
-    wal.push("-wal");
-    DatabaseStamp { database: file_stamp(path), wal: file_stamp(Path::new(&wal)) }
-}
-
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let metadata = path.metadata().ok()?;
-    Some(FileStamp { len: metadata.len(), modified: metadata.modified().ok() })
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(16)).text("hb")))
 }
 
 async fn treemap(
@@ -322,8 +419,12 @@ async fn run_db<T: Send + 'static>(
         return Err(ApiError::Timeout);
     };
     let config = state.config;
+    let workspace_root = state.options.workspace_root;
     let clone_graph_cache = state.clone_graph_cache;
-    let handle = tokio::task::spawn_blocking(move || {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let task_cancelled = Arc::clone(&cancelled);
+    let (interrupt_tx, mut interrupt_rx) = tokio::sync::oneshot::channel();
+    let mut handle = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         if !config.database.is_file() {
             return Err(DbError::Unavailable("index database does not exist".into()));
@@ -333,21 +434,49 @@ async fn run_db<T: Send + 'static>(
             .ok_or_else(|| {
                 DbError::Unavailable("index is not ready for read-only access".into())
             })?;
+        if let Some(workspace_root) = workspace_root.as_deref() {
+            db.use_worktree_scope(&config.root, Some(workspace_root)).map_err(DbError::Internal)?;
+        }
         db.set_lens_clone_graph_cache(clone_graph_cache);
+        let _ = interrupt_tx.send(db.interrupt_handle());
+        if task_cancelled.load(Ordering::Acquire) {
+            return Err(DbError::Unavailable("database request was cancelled".into()));
+        }
         operation(&db, &config)
     });
-    match tokio::time::timeout(run_budget, handle).await {
-        Err(_) => Err(ApiError::Timeout),
-        Ok(Err(error)) => {
+    let deadline = tokio::time::sleep(run_budget);
+    tokio::pin!(deadline);
+    let result = tokio::select! {
+        result = &mut handle => Some(result),
+        () = &mut deadline => {
+            cancelled.store(true, Ordering::Release);
+            match interrupt_rx.try_recv() {
+                Ok(interrupt) => interrupt.interrupt(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    tokio::spawn(async move {
+                        if let Ok(interrupt) = interrupt_rx.await {
+                            interrupt.interrupt();
+                        }
+                    });
+                },
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {},
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(1), &mut handle).await;
+            None
+        },
+    };
+    match result {
+        None => Err(ApiError::Timeout),
+        Some(Err(error)) => {
             tracing::error!(target: "rag_rat_mcp::http", %error, "database worker failed");
             Err(ApiError::Internal)
         },
-        Ok(Ok(Err(DbError::Unavailable(message)))) => Err(ApiError::Unavailable(message)),
-        Ok(Ok(Err(DbError::Internal(error)))) => {
+        Some(Ok(Err(DbError::Unavailable(message)))) => Err(ApiError::Unavailable(message)),
+        Some(Ok(Err(DbError::Internal(error)))) => {
             tracing::error!(target: "rag_rat_mcp::http", %error, "HTTP database read failed");
             Err(ApiError::Internal)
         },
-        Ok(Ok(Ok(value))) => Ok(value),
+        Some(Ok(Ok(value))) => Ok(value),
     }
 }
 

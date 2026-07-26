@@ -70,6 +70,9 @@ pub struct LensPapertrailRef {
 
 #[derive(Debug, Serialize)]
 pub struct LensDecisionRecord {
+    pub tracker: String,
+    pub project: String,
+    pub item_kind: String,
     pub item_key: String,
     pub title: Option<String>,
     pub url: Option<String>,
@@ -153,30 +156,20 @@ impl IndexDatabase {
 
     pub fn lens_file_papertrail(&self, path: &str) -> anyhow::Result<LensFilePapertrail> {
         let conn = self.storage.connection();
-        let mut seen = HashSet::new();
         let mut refs = Vec::new();
-        for reference in rag_rat_papertrail::refs_for_path(conn, path, PAPERTRAIL_LIMIT)? {
-            let tracker = reference.tracker.as_db_str().to_string();
-            let explicit_kind = reference.item_kind.map(|kind| kind.as_db_str());
+        for reference in
+            list_unique_papertrail_refs(conn, &self.active_repo_id, path, PAPERTRAIL_LIMIT)?
+        {
             let display = item_display(
                 conn,
                 &self.active_repo_id,
-                &tracker,
+                &reference.tracker,
                 &reference.project,
                 &reference.item_key,
-                explicit_kind,
+                Some(&reference.item_kind),
             )?;
-            let key = (
-                tracker.clone(),
-                reference.project.clone(),
-                display.item_kind.clone(),
-                reference.item_key.clone(),
-            );
-            if !seen.insert(key) {
-                continue;
-            }
             let url = display.url.or_else(|| {
-                (tracker == "github").then(|| {
+                (reference.tracker == "github").then(|| {
                     format!(
                         "https://github.com/{}/issues/{}",
                         reference.project, reference.item_key
@@ -184,7 +177,7 @@ impl IndexDatabase {
                 })
             });
             refs.push(LensPapertrailRef {
-                tracker,
+                tracker: reference.tracker,
                 project: reference.project,
                 item_key: reference.item_key,
                 item_kind: display.item_kind,
@@ -214,6 +207,9 @@ impl IndexDatabase {
                 Some(&record.item_kind),
             )?;
             decisions.push(LensDecisionRecord {
+                tracker: record.tracker,
+                project: record.project,
+                item_kind: record.item_kind,
                 item_key: record.item_key,
                 title: display.title,
                 url: display.url,
@@ -231,6 +227,69 @@ impl IndexDatabase {
         }
         Ok(LensFilePapertrail { refs, decisions })
     }
+}
+
+struct UniquePapertrailRef {
+    tracker: String,
+    project: String,
+    item_key: String,
+    item_kind: String,
+    ref_kind: String,
+    source_kind: String,
+    source_text: String,
+}
+
+/// Resolve nullable provider kinds, collapse repeated textual references by full item identity,
+/// then apply the editor payload cap. Limiting `papertrail_refs` first can let one noisy item evict
+/// every lower-ranked unique item.
+fn list_unique_papertrail_refs(
+    conn: &Connection,
+    repo_id: &str,
+    path: &str,
+    limit: u32,
+) -> anyhow::Result<Vec<UniquePapertrailRef>> {
+    let mut stmt = conn.prepare(
+        "WITH normalized AS MATERIALIZED (
+             SELECT ref.id, ref.tracker, ref.project, ref.item_key,
+                    COALESCE(
+                        ref.item_kind,
+                        (SELECT item.item_kind
+                         FROM papertrail_items item
+                         WHERE item.repo_id = ref.repo_id AND item.tracker = ref.tracker
+                           AND item.project = ref.project AND item.item_key = ref.item_key
+                         ORDER BY CASE item.item_kind WHEN 'issue' THEN 0 ELSE 1 END
+                         LIMIT 1),
+                        'issue'
+                    ) AS item_kind,
+                    ref.ref_kind, ref.source_kind, ref.source_text, ref.discovered_at_ms
+             FROM papertrail_refs ref
+             WHERE ref.repo_id = ?1 AND ref.source_path = ?2
+         ),
+         ranked AS (
+             SELECT *, ROW_NUMBER() OVER (
+                 PARTITION BY tracker, project, item_kind, item_key
+                 ORDER BY discovered_at_ms DESC, id DESC
+             ) AS identity_rank
+             FROM normalized
+         )
+         SELECT tracker, project, item_key, item_kind, ref_kind, source_kind, source_text
+         FROM ranked
+         WHERE identity_rank = 1
+         ORDER BY discovered_at_ms DESC, id DESC
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![repo_id, path, i64::from(limit)], |row| {
+        Ok(UniquePapertrailRef {
+            tracker: row.get(0)?,
+            project: row.get(1)?,
+            item_key: row.get(2)?,
+            item_kind: row.get(3)?,
+            ref_kind: row.get(4)?,
+            source_kind: row.get(5)?,
+            source_text: row.get(6)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn item_display(

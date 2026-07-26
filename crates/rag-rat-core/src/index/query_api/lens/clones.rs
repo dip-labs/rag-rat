@@ -69,6 +69,8 @@ pub struct LensCloneGraphMeta {
     pub hidden_low_value_classes: usize,
     pub min_tokens: i64,
     pub theta: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -358,6 +360,23 @@ impl IndexDatabase {
         theta: f64,
         min_tokens: i64,
     ) -> anyhow::Result<(LensCloneGraphMeta, i64)> {
+        if self.active_scope_is_linked_overlay() {
+            return Ok((
+                LensCloneGraphMeta {
+                    generation: None,
+                    eligible: false,
+                    stale: true,
+                    source_revision: None,
+                    current_revision: self.content_revision().ok(),
+                    finished_at_ms: None,
+                    hidden_low_value_classes: 0,
+                    min_tokens,
+                    theta,
+                    unavailable_reason: Some("linked_worktree_overlay"),
+                },
+                0,
+            ));
+        }
         let row = live_generation_row(conn)?;
         let current_revision = self.content_revision().ok();
         let Some(r) = row else {
@@ -372,6 +391,7 @@ impl IndexDatabase {
                     hidden_low_value_classes: 0,
                     min_tokens,
                     theta,
+                    unavailable_reason: Some("missing_generation"),
                 },
                 0,
             ));
@@ -395,6 +415,7 @@ impl IndexDatabase {
                 hidden_low_value_classes: 0,
                 min_tokens,
                 theta,
+                unavailable_reason: None,
             },
             r.delta_files_applied,
         ))
@@ -408,9 +429,9 @@ fn serialize_clone_graph_meta<S>(
 where
     S: serde::Serializer,
 {
-    match meta.generation {
-        Some(_) => meta.serialize(serializer),
-        None => serializer.serialize_none(),
+    match (meta.generation, meta.unavailable_reason) {
+        (Some(_), _) | (_, Some("linked_worktree_overlay")) => meta.serialize(serializer),
+        (None, _) => serializer.serialize_none(),
     }
 }
 
@@ -429,23 +450,63 @@ fn member_name(qualified_ref: &str) -> String {
 /// `ref@path:start-end` display info per member id, one batched query
 /// (partner ids come from the scoped bags, so main-table joins are in-scope).
 fn member_info(conn: &Connection, subclass: &[i64]) -> anyhow::Result<HashMap<i64, MemberInfo>> {
-    let marks = subclass.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let sql = format!(
-        "SELECT s.id, ns.value, f.path, s.start_line, s.end_line FROM symbols s JOIN files f ON \
-         f.id = s.file_id LEFT JOIN name_strings ns ON ns.id = s.qualified_name_id WHERE s.id IN \
-         ({marks})"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(subclass.iter()), |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            (r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?, r.get(3)?, r.get(4)?),
-        ))
-    })?;
     let mut out = HashMap::with_capacity(subclass.len());
-    for row in rows {
-        let (id, info) = row?;
-        out.insert(id, info);
+    for member_chunk in subclass.chunks(super::super::clones::HYDRATION_CHUNK) {
+        let marks = member_chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT s.id, ns.value, f.path, s.start_line, s.end_line FROM symbols s JOIN files f \
+             ON f.id = s.file_id LEFT JOIN name_strings ns ON ns.id = s.qualified_name_id WHERE \
+             s.id IN ({marks})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(member_chunk.iter()), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                (r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?, r.get(3)?, r.get(4)?),
+            ))
+        })?;
+        for row in rows {
+            let (id, info) = row?;
+            out.insert(id, info);
+        }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use rag_rat_db::schema;
+
+    use super::*;
+
+    #[test]
+    fn member_info_hydrates_more_than_sqlites_minimum_variable_limit() {
+        let conn = Connection::open_in_memory().unwrap();
+        schema::apply(&conn, &crate::index::migration_hooks()).unwrap();
+        conn.execute(
+            "INSERT INTO files(path, language, kind, sha256, modified_at_ms, indexed_at_ms,
+                               commit_sha, worktree_id)
+             VALUES ('src/lib.rs', 'rust', 'source', 'sha', 0, 0, 'c', '')",
+            [],
+        )
+        .unwrap();
+        let file_id = conn.last_insert_rowid();
+        let mut ids = Vec::new();
+        for ordinal in 0..1_001 {
+            conn.execute(
+                "INSERT INTO symbols(file_id, language, name, kind, start_byte, end_byte,
+                                     start_line, end_line)
+                 VALUES (?1, 'rust', ?2, 'function', ?3, ?3 + 1, ?3 + 1, ?3 + 1)",
+                params![file_id, format!("f{ordinal}"), ordinal],
+            )
+            .unwrap();
+            ids.push(conn.last_insert_rowid());
+        }
+        crate::index::install_scope_view(&conn, "c", "").unwrap();
+        let inserted = ids.len();
+        ids.extend(10_000..50_000);
+
+        let info = member_info(&conn, &ids).unwrap();
+        assert_eq!(info.len(), inserted);
+    }
 }

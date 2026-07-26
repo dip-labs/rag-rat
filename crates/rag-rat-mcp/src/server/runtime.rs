@@ -23,7 +23,7 @@ pub async fn run_stdio(
         // runs a final timeout-skip pass. (Hot-upgrade is Unix-only.)
         let _watcher = rag_rat_core::watch::Watcher::spawn(config.clone());
         let service = RagRatService::new(config.clone(), output_format).serve(stdio()).await?;
-        let _lens_server = AbortOnDrop(crate::lens_server::spawn(config));
+        let _lens_server = crate::lens_server::spawn(config);
         service.waiting().await?;
         Ok(())
     }
@@ -41,11 +41,12 @@ pub async fn run_stdio_dormant(output_format: rag_rat_core::OutputFormat) -> any
     Ok(())
 }
 
-/// Aborts a spawned active-lifecycle task when dropped so listeners, discovery files, and election
-/// locks release promptly. A Unix hot-`exec` replaces the process image instead, and the successor
-/// re-elects after close-on-exec releases the descriptors.
+/// Aborts the Unix hook-listener task on shutdown. A hot-`exec` replaces the process image instead,
+/// and the successor re-elects after close-on-exec releases the descriptors.
+#[cfg(unix)]
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
+#[cfg(unix)]
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
@@ -104,7 +105,7 @@ async fn run_stdio_unix(
     // The loopback editor API belongs to the same ACTIVE lifecycle as the watcher and hook
     // listener. The task fails open: election, bind, or publication errors are warnings and never
     // terminate the stdio MCP service.
-    let _lens_server = AbortOnDrop(crate::lens_server::spawn(config.clone()));
+    let _lens_server = crate::lens_server::spawn(config.clone());
 
     // Arm the SIGUSR1 hot-upgrade handler only when an install target is configured.
     if let Some(install_path) = install_path {

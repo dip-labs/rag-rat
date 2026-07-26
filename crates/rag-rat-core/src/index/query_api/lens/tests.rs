@@ -121,6 +121,25 @@ fn hops_and_chunk_text_keep_stable_compatibility_fields_on_read_only_open() {
 }
 
 #[test]
+fn chunk_text_rejects_stale_source_without_healing_the_read_only_index() {
+    let (_temp, config) = indexed_config();
+    let db = IndexDatabase::try_open_config_read_only(&config).unwrap().expect("read-only index");
+    let chunk_id: i64 = db
+        .storage
+        .connection()
+        .query_row(
+            "SELECT chunks.id FROM chunks JOIN files ON files.id = chunks.file_id LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    fs::write(config.root.join("src/lib.rs"), "completely different source\n").unwrap();
+
+    let error = db.lens_chunk_text(chunk_id).unwrap_err().to_string();
+    assert!(error.contains("StaleChunk"), "{error}");
+}
+
+#[test]
 fn graph_compositions_exclude_edges_with_out_of_scope_endpoints() {
     let (_temp, config) = indexed_config();
     let db = IndexDatabase::open_config(&config).unwrap();
@@ -638,6 +657,10 @@ fn file_papertrail_resolves_refs_and_selected_decision_anchors() {
 
     assert_eq!(papertrail.decisions.len(), 2);
     let symbol = papertrail.decisions.iter().find(|decision| decision.item_key == "5").unwrap();
+    assert_eq!(
+        (symbol.tracker.as_str(), symbol.project.as_str(), symbol.item_kind.as_str()),
+        ("github", "o/r", "issue")
+    );
     assert!(symbol.line.is_some());
     assert_eq!(symbol.title.as_deref(), Some("Tracked issue"));
     assert_eq!(
@@ -649,6 +672,45 @@ fn file_papertrail_resolves_refs_and_selected_decision_anchors() {
     let file = papertrail.decisions.iter().find(|decision| decision.item_key == "7").unwrap();
     assert_eq!(file.line, None);
     assert_eq!(file.root_issue.as_deref(), Some("File decision"));
+}
+
+#[test]
+fn file_papertrail_deduplicates_items_before_applying_the_limit() {
+    let (_temp, config) = indexed_config();
+    let db = IndexDatabase::open_config(&config).unwrap();
+    let conn = db.storage.connection();
+    for ordinal in 0..60 {
+        conn.execute(
+            "INSERT INTO papertrail_refs(
+                 tracker, project, item_key, item_kind, ref_kind, source_kind,
+                 source_path, source_text, discovered_at_ms, repo_id
+             ) VALUES ('github', 'o/r', 'duplicate', 'issue', 'annotation', 'file',
+                       'src/lib.rs', ?1, ?2, ?3)",
+            params![format!("duplicate {ordinal}"), 1_000 + ordinal, db.active_repo_id],
+        )
+        .unwrap();
+    }
+    for ordinal in 0..49 {
+        conn.execute(
+            "INSERT INTO papertrail_refs(
+                 tracker, project, item_key, item_kind, ref_kind, source_kind,
+                 source_path, source_text, discovered_at_ms, repo_id
+             ) VALUES ('github', 'o/r', ?1, 'issue', 'annotation', 'file',
+                       'src/lib.rs', ?2, ?3, ?4)",
+            params![
+                format!("unique-{ordinal}"),
+                format!("unique {ordinal}"),
+                ordinal,
+                db.active_repo_id
+            ],
+        )
+        .unwrap();
+    }
+
+    let refs = db.lens_file_papertrail("src/lib.rs").unwrap().refs;
+    assert_eq!(refs.len(), 50);
+    assert_eq!(refs.iter().filter(|reference| reference.item_key == "duplicate").count(), 1);
+    assert!(refs.iter().any(|reference| reference.item_key == "unique-0"));
 }
 
 fn indexed_config() -> (tempfile::TempDir, Config) {
