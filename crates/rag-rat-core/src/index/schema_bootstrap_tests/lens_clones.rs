@@ -116,8 +116,6 @@ fn lens_file_clones_serves_coherent_class_with_partners() {
         !std::sync::Arc::ptr_eq(&graph_before_mutation, &graph_after_mutation),
         "in-place graph mutation epochs invalidate cached components"
     );
-
-    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
@@ -161,7 +159,4 @@ fn lens_clone_graph_is_explicitly_unavailable_for_a_linked_overlay() {
     assert_eq!(result.clone_graph.unavailable_reason, Some("linked_worktree_overlay"));
     let wire = serde_json::to_value(result).unwrap();
     assert_eq!(wire["clone_graph"]["unavailable_reason"], "linked_worktree_overlay");
-
-    let _ = fs::remove_dir_all(&main);
-    let _ = fs::remove_dir_all(&linked);
 }
