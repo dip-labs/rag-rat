@@ -8,12 +8,12 @@ use serde::Serialize;
 use super::super::clones::precompute::{build_anchor_index, live_generation_row};
 use crate::index::IndexDatabase;
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct LensTreemap {
     pub files: Vec<LensTreemapFile>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct LensTreemapFile {
     pub path: String,
     pub language: String,

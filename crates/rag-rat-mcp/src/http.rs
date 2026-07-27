@@ -92,6 +92,7 @@ struct HttpState {
     // 2s through a fresh read-only connection. One entry per router collapses that to ~1
     // version computation per second regardless of client count.
     version_cache: Arc<tokio::sync::Mutex<Option<(Instant, rag_rat_core::index::LensVersion)>>>,
+    treemap_cache: Arc<tokio::sync::Mutex<Option<(Instant, rag_rat_core::index::LensTreemap)>>>,
 }
 
 /// Build the editor API router. The state deliberately owns no database handle: every request
@@ -104,6 +105,7 @@ pub fn router(config: Config, options: ServeOptions) -> Router {
         blocking_workers: Arc::new(Semaphore::new(workers)),
         clone_graph_cache: Arc::default(),
         version_cache: Arc::default(),
+        treemap_cache: Arc::default(),
     };
     Router::new()
         .route("/api/health", get(health))
@@ -309,7 +311,17 @@ async fn events(
 async fn treemap(
     State(state): State<HttpState>,
 ) -> Result<Json<rag_rat_core::index::LensTreemap>, ApiError> {
-    run_db(state, |db, _| Ok(db.lens_treemap()?)).await.map(Json)
+    {
+        let cache = state.treemap_cache.lock().await;
+        if let Some((computed_at, treemap)) = cache.as_ref()
+            && computed_at.elapsed() < VERSION_CACHE_TTL
+        {
+            return Ok(Json(treemap.clone()));
+        }
+    }
+    let treemap = run_db(state.clone(), |db, _| Ok(db.lens_treemap()?)).await?;
+    *state.treemap_cache.lock().await = Some((Instant::now(), treemap.clone()));
+    Ok(Json(treemap))
 }
 
 async fn file_clones(

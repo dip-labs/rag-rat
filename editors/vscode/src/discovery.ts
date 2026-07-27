@@ -14,6 +14,9 @@ interface LensDiscovery {
 
 const DISCOVERY_TTL_MS = 2_000;
 
+/** A discovery file pointing off-loopback is a hard boundary violation, never "try next folder". */
+class NonLoopbackDiscoveryError extends Error {}
+
 export class LensEndpointResolver {
   private cached: { endpoint: LensEndpoint; at: number } | undefined;
 
@@ -75,11 +78,11 @@ export class LensEndpointResolver {
         const baseUrl = normalizeServerUrl(discovery.url);
         const host = new URL(baseUrl).hostname;
         if (!['127.0.0.1', 'localhost', '[::1]'].includes(host)) {
-          throw new Error(`refusing non-loopback Lens discovery URL ${baseUrl}`);
+          throw new NonLoopbackDiscoveryError(`refusing non-loopback Lens discovery URL ${baseUrl}`);
         }
         return { baseUrl, token: discovery.ownership_token };
       } catch (error) {
-        if (error instanceof Error && error.message.startsWith('refusing non-loopback')) {
+        if (error instanceof NonLoopbackDiscoveryError) {
           throw error;
         }
       }

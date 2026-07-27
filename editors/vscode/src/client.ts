@@ -203,7 +203,10 @@ export class LensClient {
     if (minTokens != null) {
       params.min_tokens = String(minTokens);
     }
-    return this.get('/api/file/clones', params);
+    // The clone payload is the drift-prone boundary (nullable max_similarity, arbitrary refine
+    // JSON). Validate and coerce at the edge so a hosted server version can never crash the
+    // rendering lanes with `undefined.toFixed`.
+    return validateFileClones(await this.get<unknown>('/api/file/clones', params));
   }
   async fileMemories(path: string): Promise<FileMemory[]> {
     return (await this.get<{ memories: FileMemory[] }>('/api/file/memories', { path })).memories;
@@ -264,6 +267,69 @@ function requestHeaders(endpoint: LensEndpoint, accept = 'application/json'): He
   return endpoint.token
     ? { Accept: accept, Authorization: `Bearer ${endpoint.token}` }
     : { Accept: accept };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function numberOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function numberOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function stringOrNull(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+export function validateFileClones(value: unknown): {
+  clone_regions: CloneRegion[];
+  clone_graph?: Record<string, unknown>;
+} {
+  const root = isRecord(value) ? value : {};
+  return {
+    clone_regions: Array.isArray(root.clone_regions)
+      ? root.clone_regions.filter(isRecord).map(coerceRegion)
+      : [],
+    clone_graph: isRecord(root.clone_graph) ? root.clone_graph : undefined,
+  };
+}
+
+function coerceRegion(value: Record<string, unknown>): CloneRegion {
+  const refine = isRecord(value.refine) ? value.refine : undefined;
+  return {
+    start_line: numberOrNull(value.start_line),
+    end_line: numberOrNull(value.end_line),
+    byte_offset: numberOr(value.byte_offset, 0),
+    class_id: numberOrNull(value.class_id),
+    symbol: stringOrNull(value.symbol),
+    max_similarity: numberOrNull(value.max_similarity),
+    partners: Array.isArray(value.partners) ? value.partners.filter(isRecord).map(coercePartner) : [],
+    refine: refine
+      ? {
+          template: typeof refine.template === 'string' ? refine.template : '',
+          proposed_signature: refine.proposed_signature,
+          variation_points: refine.variation_points,
+          confidence: typeof refine.confidence === 'string' ? refine.confidence : '',
+          anti_unify_coverage: numberOr(refine.anti_unify_coverage, 0),
+          lcs_ratio: numberOr(refine.lcs_ratio, 0),
+          refactorability: numberOr(refine.refactorability, 0),
+        }
+      : undefined,
+  };
+}
+
+function coercePartner(value: Record<string, unknown>): ClonePartner {
+  return {
+    path: stringOrNull(value.path) ?? '',
+    start_line: numberOrNull(value.start_line),
+    end_line: numberOrNull(value.end_line),
+    similarity: numberOr(value.similarity, 0),
+    symbol: stringOrNull(value.symbol),
+  };
 }
 
 // > 2× the server's 16s keep-alive interval: a silent half-open connection (sleep/wake, VPN,

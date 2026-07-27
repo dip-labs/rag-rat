@@ -294,17 +294,43 @@ pub fn ownership_token() -> anyhow::Result<String> {
 }
 
 /// The worktree where discovery, election keys, and source scoping anchor: the reanchored linked
-/// worktree when config resolution recorded one, else the git worktree TOP (so a subdir-rooted
-/// `[index] root` still publishes where the extension probes), else the config root in non-git
-/// trees.
+/// worktree when config resolution recorded one; else the LAUNCHING linked worktree when the
+/// process cwd is a sibling of `config.root`'s repo (a config-less branch worktree nested under
+/// the main checkout — the election must never collide with main's); else the git worktree TOP
+/// (so a subdir-rooted `[index] root` still publishes where the extension probes); else the
+/// config root in non-git trees.
 pub fn workspace_root(config: &Config) -> PathBuf {
     if let Some(reanchored) = config.source_root_reanchored_from.clone() {
         return reanchored;
+    }
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(linked) = validated_linked_worktree(&config.root, &cwd)
+    {
+        return linked;
     }
     rag_rat_base::repo_discover::discover_repo(&config.root)
         .ok()
         .and_then(|repo| repo.workdir().map(Path::to_path_buf))
         .unwrap_or_else(|| config.root.clone())
+}
+
+/// `candidate` is a LINKED worktree (its per-worktree git dir differs from the common dir) of the
+/// same repository as `root`. Mirrors `git_context::validated_sibling_worktree` — a main worktree,
+/// a foreign repo, or an unreadable path returns `None` so the caller falls back to base scope
+/// rather than serving the wrong repo.
+fn validated_linked_worktree(root: &Path, candidate: &Path) -> Option<PathBuf> {
+    let repo = rag_rat_base::repo_discover::discover_repo(candidate).ok()?;
+    let git_dir = repo.git_dir().canonicalize().ok()?;
+    let common_dir = repo.common_dir().canonicalize().ok()?;
+    if git_dir == common_dir {
+        return None;
+    }
+    let root_common =
+        rag_rat_base::repo_discover::discover_repo(root).ok()?.common_dir().canonicalize().ok()?;
+    if common_dir != root_common {
+        return None;
+    }
+    repo.workdir().map(Path::to_path_buf)
 }
 
 fn origins_from_env() -> Vec<String> {
