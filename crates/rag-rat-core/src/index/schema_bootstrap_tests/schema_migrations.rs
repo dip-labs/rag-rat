@@ -1404,8 +1404,6 @@ fn migration_090_adds_account_candidate_reservations() {
 /// from the grow-only candidate DAG.
 #[test]
 fn migration_092_normalizes_invite_receipts() {
-    assert_eq!(schema::LATEST_SCHEMA_VERSION, 92, "move this pin with the next schema migration");
-
     let bare = rusqlite::Connection::open_in_memory().unwrap();
     schema::apply_sync_invites(&bare).unwrap();
     bare.execute(
@@ -1461,7 +1459,7 @@ fn migration_092_normalizes_invite_receipts() {
 
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     schema::apply(&conn, &crate::index::migration_hooks()).unwrap();
-    assert_eq!(schema::status(&conn).unwrap().current_version, 92);
+    assert_eq!(schema::status(&conn).unwrap().current_version, schema::LATEST_SCHEMA_VERSION);
     let recorded: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM schema_version
@@ -1471,6 +1469,29 @@ fn migration_092_normalizes_invite_receipts() {
         )
         .unwrap();
     assert_eq!(recorded, 1, "the forward migration records V092");
+}
+
+/// V093 (#567) adds receiver_type_hint_id to edges_data and updates the edges view.
+#[test]
+fn migration_093_receiver_type_hint_interning() {
+    assert_eq!(schema::LATEST_SCHEMA_VERSION, 93, "move this pin with the next schema migration");
+
+    let bare = rusqlite::Connection::open_in_memory().unwrap();
+    schema::apply(&bare, &crate::index::migration_hooks()).unwrap();
+    schema::apply_receiver_type_hint_interning(&bare).unwrap();
+    schema::apply_receiver_type_hint_interning(&bare).expect("replay is a no-op");
+    assert!(schema::column_exists(&bare, "edges_data", "receiver_type_hint_id").unwrap());
+
+    assert_eq!(schema::status(&bare).unwrap().current_version, 93);
+    let recorded: i64 = bare
+        .query_row(
+            "SELECT COUNT(*) FROM schema_version
+              WHERE id = '093_receiver_type_hint_interning'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(recorded, 1, "the forward migration records V093");
 }
 
 /// V091 (#949) tracks the live key-target count each invite reservation covers, so fold-time
