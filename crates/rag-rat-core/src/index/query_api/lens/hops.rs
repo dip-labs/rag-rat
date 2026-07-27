@@ -93,16 +93,18 @@ pub(super) fn adapt_hops(
         .into_iter()
         .filter_map(|hop| {
             let symbol = info.get(&hop.edge_id)?;
-            let callsite = hop.callsite;
+            // A hop without a callsite has no stable editor anchor — fabricating line 1 of an
+            // empty path would paint a misleading lens.
+            let callsite = hop.callsite?;
             Some(LensSymbolHop {
                 edge_kind: hop.edge_kind,
                 confidence: hop.confidence,
                 resolution: hop.resolution,
-                source_start_line: callsite.as_ref().map_or(1, |site| site.line),
+                source_start_line: callsite.line,
                 name: symbol.name.clone(),
                 qname: symbol.qname.clone(),
                 kind: Some(symbol.kind.clone()),
-                path: callsite.map_or_else(String::new, |site| site.path),
+                path: callsite.path,
             })
         })
         .collect())

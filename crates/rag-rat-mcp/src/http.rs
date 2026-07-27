@@ -88,6 +88,10 @@ struct HttpState {
     options: ServeOptions,
     blocking_workers: Arc<Semaphore>,
     clone_graph_cache: Arc<LensCloneGraphCache>,
+    // Bounded global freshness cache: without it every SSE client pays 16 COUNT/MAX scans every
+    // 2s through a fresh read-only connection. One entry per router collapses that to ~1
+    // version computation per second regardless of client count.
+    version_cache: Arc<tokio::sync::Mutex<Option<(Instant, rag_rat_core::index::LensVersion)>>>,
 }
 
 /// Build the editor API router. The state deliberately owns no database handle: every request
@@ -99,6 +103,7 @@ pub fn router(config: Config, options: ServeOptions) -> Router {
         options,
         blocking_workers: Arc::new(Semaphore::new(workers)),
         clone_graph_cache: Arc::default(),
+        version_cache: Arc::default(),
     };
     Router::new()
         .route("/api/health", get(health))
@@ -140,6 +145,15 @@ async fn authorize_and_apply_cors(
     if request.method() == Method::OPTIONS {
         let mut response = StatusCode::NO_CONTENT.into_response();
         apply_cors_headers(response.headers_mut(), allowed_origin);
+        if allowed_origin.is_some() {
+            // Chrome's Private Network Access blocks public-page → loopback requests unless the
+            // preflight opts in. Safe to emit here: `allowed_origin` is exact-allowlisted, and
+            // every route still requires the bearer token.
+            response.headers_mut().insert(
+                axum::http::HeaderName::from_static("access-control-allow-private-network"),
+                HeaderValue::from_static("true"),
+            );
+        }
         return response;
     }
     if let Some(expected) = state.options.auth_token.as_deref() {
@@ -229,16 +243,34 @@ async fn status(
     run_db(state, |db, config| Ok(db.lens_status(config)?)).await.map(Json)
 }
 
+const VERSION_CACHE_TTL: Duration = Duration::from_secs(1);
+
+async fn cached_lens_version(
+    state: HttpState,
+) -> Result<rag_rat_core::index::LensVersion, ApiError> {
+    {
+        let cache = state.version_cache.lock().await;
+        if let Some((computed_at, version)) = cache.as_ref()
+            && computed_at.elapsed() < VERSION_CACHE_TTL
+        {
+            return Ok(version.clone());
+        }
+    }
+    let version = run_db(state.clone(), |db, _| Ok(db.lens_version()?)).await?;
+    *state.version_cache.lock().await = Some((Instant::now(), version.clone()));
+    Ok(version)
+}
+
 async fn version(
     State(state): State<HttpState>,
 ) -> Result<Json<rag_rat_core::index::LensVersion>, ApiError> {
-    run_db(state, |db, _| Ok(db.lens_version()?)).await.map(Json)
+    cached_lens_version(state).await.map(Json)
 }
 
 async fn events(
     State(state): State<HttpState>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let initial = run_db(state.clone(), |db, _| Ok(db.lens_version()?)).await?;
+    let initial = cached_lens_version(state.clone()).await?;
     let mut interval = tokio::time::interval(Duration::from_secs(2));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let stream = futures_util::stream::unfold(
@@ -255,8 +287,7 @@ async fn events(
                         () = state.options.control.stopped() => return None,
                         _ = interval.tick() => {},
                     }
-                    let Ok(version) = run_db(state.clone(), |db, _| Ok(db.lens_version()?)).await
-                    else {
+                    let Ok(version) = cached_lens_version(state.clone()).await else {
                         continue;
                     };
                     if last.as_ref() == Some(&version) {

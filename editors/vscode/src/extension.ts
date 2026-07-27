@@ -62,7 +62,11 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const d = await store.data(path);
     if (!d) {
-      logError(`overlays ${path}`, new Error('store fetch failed (server offline?)'));
+      // Only a genuine fetch failure warrants an error line; epoch invalidation (SSE refresh
+      // racing an in-flight load) is routine and resolves on the next request.
+      if (store.lastFailure) {
+        logError(`overlays ${path}`, store.lastFailure);
+      }
       return;
     }
     if (overlays.isEnabled) {

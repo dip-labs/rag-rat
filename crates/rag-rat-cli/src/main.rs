@@ -467,10 +467,15 @@ fn serve_http(config: Config, args: &ServeArgs) -> anyhow::Result<()> {
         None => rag_rat_mcp::lens_server::ownership_token()?,
     };
     anyhow::ensure!(!token.is_empty(), "lens bearer token must not be empty");
+    // Election BEFORE side effects: a second `rag-rat serve` on the same worktree must fail
+    // fast without healing the index or spawning a watcher it never uses.
+    let workspace_root = rag_rat_mcp::lens_server::workspace_root(&config);
+    let election_lock = rag_rat_base::locks::FileLock::try_acquire(
+        &rag_rat_base::locks::lens_server_lock_path_for(&config, &workspace_root),
+    )?
+    .ok_or_else(|| anyhow::anyhow!("a lens server already owns this worktree"))?;
     drop(IndexDatabase::open_config(&config)?);
     let _watcher = rag_rat_core::watch::Watcher::spawn(config.clone());
-    let workspace_root =
-        config.source_root_reanchored_from.clone().unwrap_or_else(|| config.root.clone());
     let address = std::net::SocketAddr::new(args.bind, args.port);
     let allowed_origins = args.allow_origin.clone();
     let runtime =
@@ -482,6 +487,7 @@ fn serve_http(config: Config, args: &ServeArgs) -> anyhow::Result<()> {
             address,
             token,
             allowed_origins,
+            election_lock,
             shutdown_signal(),
         )
         .await

@@ -55,14 +55,14 @@ fn lens_file_clones_serves_coherent_class_with_partners() {
     assert!(!region.class_key.is_empty());
     assert_eq!(region.partners.len(), 1, "only the renamed clone partners: {region:?}");
     let partner = &region.partners[0];
-    assert_eq!(partner.symbol, "load_order");
+    assert_eq!(partner.symbol.as_deref(), Some("load_order"));
     assert_eq!(partner.path, "src/b.rs");
     assert!(partner.similarity >= 0.7, "renamed clones clear theta: {partner:?}");
 
     // Dual anchoring: the same-file sibling is itself a region with the mirror partner.
     let res_b = db.lens_file_clones("src/b.rs", 0.7, 0).unwrap();
     assert_eq!(res_b.clone_regions.len(), 1);
-    assert_eq!(res_b.clone_regions[0].partners[0].symbol, "load_user");
+    assert_eq!(res_b.clone_regions[0].partners[0].symbol.as_deref(), Some("load_user"));
     assert_eq!(
         res_b.clone_regions[0].class_key, region.class_key,
         "both anchors of the pair share one class identity"

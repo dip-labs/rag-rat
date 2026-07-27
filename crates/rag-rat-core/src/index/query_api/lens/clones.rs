@@ -42,7 +42,7 @@ pub struct LensClonePartner {
     pub start_line: i64,
     pub end_line: i64,
     pub similarity: f64,
-    pub symbol: String,
+    pub symbol: Option<String>,
 }
 
 /// The extract-helper preview payload from `clone_refinements`, attached only
@@ -163,7 +163,7 @@ impl IndexDatabase {
         // Symbols of the requested file, in the ACTIVE scope (the temp files view).
         let mut stmt = conn.prepare(
             "SELECT s.id, s.name, s.start_byte, s.start_line, s.end_line FROM symbols s JOIN \
-             files f ON f.id = s.file_id WHERE f.path = ?1 ORDER BY s.start_line",
+             files f ON f.id = s.file_id WHERE f.path = ?1 ORDER BY s.start_line, s.id",
         )?;
         let file_symbols: Vec<(i64, String, i64, i64, i64)> = stmt
             .query_map([path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
@@ -309,7 +309,7 @@ impl IndexDatabase {
                         start_line: *sl,
                         end_line: *el,
                         similarity: sim(symbol_id, *id),
-                        symbol: qref.as_deref().map(member_name).unwrap_or_default(),
+                        symbol: qref.as_deref().map(member_name),
                     })
                 })
                 .collect();
@@ -410,10 +410,11 @@ impl IndexDatabase {
             )
             .ok()
             .flatten();
+        let compatible = r.normalizer_version == rag_rat_clones::NORM_VERSION;
         Ok((
             LensCloneGraphMeta {
                 generation: Some(r.generation),
-                eligible: r.normalizer_version == rag_rat_clones::NORM_VERSION,
+                eligible: compatible,
                 stale: current_revision.as_deref() != Some(r.source_revision.as_str()),
                 source_revision: Some(r.source_revision),
                 current_revision,
@@ -421,7 +422,9 @@ impl IndexDatabase {
                 hidden_low_value_classes: 0,
                 min_tokens,
                 theta,
-                unavailable_reason: None,
+                // Preserve WHY a present generation cannot serve, so the editor can distinguish
+                // "rebuild needed" from "no clones".
+                unavailable_reason: (!compatible).then_some("normalizer_mismatch"),
             },
             r.delta_files_applied,
         ))

@@ -56,11 +56,36 @@ struct DiscoveryGuard {
 
 impl DiscoveryGuard {
     fn publish(path: PathBuf, discovery: &LensDiscovery) -> anyhow::Result<Self> {
+        // Best-effort hygiene: the discovery file carries a bearer credential, so make sure the
+        // sockets dir is ignored by git in repos that do not already ignore `.rag-rat/`.
+        // Fail-open — publication must never fail over a gitignore line.
+        let _ = ignore_sockets_dir(&path);
         let mut contents = serde_json::to_vec_pretty(discovery)?;
         contents.push(b'\n');
         write_atomic(&path, &contents)?;
         Ok(Self { path, ownership_token: discovery.ownership_token.clone() })
     }
+}
+
+fn ignore_sockets_dir(discovery_path: &Path) -> anyhow::Result<()> {
+    let Some(rag_rat_dir) = discovery_path.parent().and_then(Path::parent) else {
+        return Ok(());
+    };
+    let gitignore = rag_rat_dir.join(".gitignore");
+    let existing = fs::read_to_string(&gitignore).unwrap_or_default();
+    if existing.lines().any(|line| {
+        let line = line.trim();
+        line == "sockets/" || line == "/sockets/" || line == "sockets"
+    }) {
+        return Ok(());
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str("sockets/\n");
+    fs::write(&gitignore, updated)?;
+    Ok(())
 }
 
 impl Drop for DiscoveryGuard {
@@ -93,20 +118,28 @@ pub(crate) fn spawn(config: Config) -> Option<LensServerHandle> {
     let control = ServeControl::default();
     let task_control = control.clone();
     let task = tokio::spawn(async move {
+        // A persistent startup failure (uncreatable locks dir, busy port range) must not warn
+        // once per second forever: back off exponentially up to a minute and reset on success.
+        let mut retry_after_ms = 1_000_u64;
         loop {
             if task_control.is_stopping() {
                 return;
             }
-            if let Err(error) = run(config.clone(), task_control.clone()).await {
-                tracing::warn!(
-                    target: "rag_rat_mcp::lens_server",
-                    %error,
-                    "lens HTTP server unavailable; retrying while MCP continues"
-                );
-                tokio::select! {
-                    () = task_control.stopped() => return,
-                    () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
-                }
+            match run(config.clone(), task_control.clone()).await {
+                Ok(()) => retry_after_ms = 1_000,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "rag_rat_mcp::lens_server",
+                        %error,
+                        retry_after_ms,
+                        "lens HTTP server unavailable; retrying while MCP continues"
+                    );
+                    tokio::select! {
+                        () = task_control.stopped() => return,
+                        () = tokio::time::sleep(std::time::Duration::from_millis(retry_after_ms)) => {},
+                    }
+                    retry_after_ms = (retry_after_ms * 2).min(60_000);
+                },
             }
         }
     });
@@ -124,9 +157,17 @@ async fn run_on_ports(
 ) -> anyhow::Result<()> {
     let workspace_root = workspace_root(&config);
     let lock_path = rag_rat_base::locks::lens_server_lock_path_for(&config, &workspace_root);
+    let mut election_logged = false;
     let _election_lock = loop {
         if let Some(lock) = FileLock::try_acquire(&lock_path)? {
             break lock;
+        }
+        if !election_logged {
+            election_logged = true;
+            tracing::info!(
+                target: "rag_rat_mcp::lens_server",
+                "another process owns the lens election for this worktree; standing by"
+            );
         }
         tokio::select! {
             () = control.stopped() => return Ok(()),
@@ -176,11 +217,12 @@ pub async fn serve_standalone(
     address: SocketAddr,
     auth_token: String,
     allowed_origins: Vec<String>,
+    election_lock: FileLock,
     shutdown: impl Future<Output = std::io::Result<()>> + Send + 'static,
 ) -> anyhow::Result<()> {
-    let lock_path = rag_rat_base::locks::lens_server_lock_path_for(&config, &workspace_root);
-    let _election_lock = FileLock::try_acquire(&lock_path)?
-        .ok_or_else(|| anyhow::anyhow!("a lens server already owns this worktree"))?;
+    // The caller acquires the election lock before any side effects (index heal, watcher) so a
+    // contended worktree fails fast.
+    let _election_lock = election_lock;
     let listener = TcpListener::bind(address).await?;
     let repo_id = rag_rat_base::repo_identity::resolve_repo_identity(
         &config.root,
@@ -251,8 +293,18 @@ pub fn ownership_token() -> anyhow::Result<String> {
     Ok(token)
 }
 
-fn workspace_root(config: &Config) -> PathBuf {
-    config.source_root_reanchored_from.clone().unwrap_or_else(|| config.root.clone())
+/// The worktree where discovery, election keys, and source scoping anchor: the reanchored linked
+/// worktree when config resolution recorded one, else the git worktree TOP (so a subdir-rooted
+/// `[index] root` still publishes where the extension probes), else the config root in non-git
+/// trees.
+pub fn workspace_root(config: &Config) -> PathBuf {
+    if let Some(reanchored) = config.source_root_reanchored_from.clone() {
+        return reanchored;
+    }
+    rag_rat_base::repo_discover::discover_repo(&config.root)
+        .ok()
+        .and_then(|repo| repo.workdir().map(Path::to_path_buf))
+        .unwrap_or_else(|| config.root.clone())
 }
 
 fn origins_from_env() -> Vec<String> {

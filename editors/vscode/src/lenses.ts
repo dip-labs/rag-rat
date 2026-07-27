@@ -15,6 +15,7 @@ import type { FileStore } from './store';
 
 const DOC_SCHEME = 'rag-rat-doc';
 const docContents = new Map<string, string>();
+const DOC_CACHE_LIMIT = 200;
 let docSeq = 0;
 
 export class LensDocProvider implements vscode.TextDocumentContentProvider {
@@ -26,6 +27,14 @@ export class LensDocProvider implements vscode.TextDocumentContentProvider {
 function openDoc(title: string, markdown: string): Thenable<void> {
   const key = `/${docSeq++}-${encodeURIComponent(title)}.md`;
   docContents.set(key, markdown);
+  // Evict the oldest entry (Map preserves insertion order) so a long session's quick-pick docs
+  // cannot grow the map without bound.
+  if (docContents.size > DOC_CACHE_LIMIT) {
+    const oldest = docContents.keys().next().value;
+    if (oldest) {
+      docContents.delete(oldest);
+    }
+  }
   return vscode.workspace
     .openTextDocument(vscode.Uri.parse(`${DOC_SCHEME}:${key}`))
     .then((doc) => vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside, true))

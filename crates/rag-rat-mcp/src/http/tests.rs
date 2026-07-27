@@ -467,6 +467,7 @@ async fn blocking_database_work_obeys_the_timeout() {
         options,
         blocking_workers: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
         clone_graph_cache: std::sync::Arc::default(),
+        version_cache: std::sync::Arc::default(),
     };
     let error = run_db(state, |_, _| {
         std::thread::sleep(Duration::from_millis(100));

@@ -37,6 +37,8 @@ export class FileStore {
   private cache = new Map<string, FileData>();
   private pending = new Map<string, Promise<FileData | undefined>>();
   private epoch = 0;
+  /** Last fetch failure; `undefined` after a successful load or an epoch invalidation. */
+  lastFailure: unknown;
 
   constructor(
     private readonly client: LensClient,
@@ -108,9 +110,11 @@ export class FileStore {
       if (this.epoch !== epoch) {
         return undefined;
       }
+      this.lastFailure = undefined;
       this.cache.set(path, data);
       return data;
-    } catch {
+    } catch (error) {
+      this.lastFailure = error;
       return undefined;
     }
   }

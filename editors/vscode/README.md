@@ -17,7 +17,7 @@ Start the authenticated backend from the repository root:
 rag-rat mcp
 ```
 
-Then F5 ("Run Web Extension") opens an Extension Development Host; extension
+Then F5 ("Run Web Extension (webworker host)") opens an Extension Development Host; extension
 code changes need a debug restart / Reload Window (no hot-swap in the host).
 
 ## Features (MVP)
@@ -30,10 +30,12 @@ code changes need a debug restart / Reload Window (no hot-swap in the host).
 - SSE-driven refresh when the index or enrichment data changes
 
 The extension discovers the loopback URL and bearer token from
-`.rag-rat/sockets/lens.json`. For a hosted server, run **rag-rat Lens: Configure
-Server**; the URL is stored in settings and the bearer token in VS Code
-SecretStorage. Browser extension hosts also require their exact Origin in the
-server's `--allow-origin` / `RAG_RAT_LENS_ORIGINS` allowlist.
+`.rag-rat/sockets/lens.json` (local file-system workspaces only). For a hosted server, run
+**rag-rat Lens: Configure Server**; the URL is stored in settings and the bearer token in VS Code
+SecretStorage. Browser extension hosts (vscode.dev, Codespaces web UI) also require their exact
+Origin in the server's `--allow-origin` / `RAG_RAT_LENS_ORIGINS` allowlist, and Chrome requires
+the server to opt into Private Network Access — the Rust server emits that header on preflights
+from allowed origins.
 
 Lens currently requires a single-root workspace. Desktop, remote, and virtual
 workspace document schemes are supported; multi-root windows fail closed so

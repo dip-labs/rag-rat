@@ -187,9 +187,28 @@ pub(crate) struct ServeArgs {
     /// omitted; non-loopback serving requires an explicit token variable.
     #[arg(long, value_name = "ENV_VAR")]
     pub token_env: Option<String>,
-    /// Exact browser Origin allowed to call the API. Repeat for multiple trusted origins.
-    #[arg(long, value_name = "ORIGIN")]
+    /// Exact browser Origin allowed to call the API (`scheme://host[:port]`, no path). Repeat
+    /// for multiple trusted origins.
+    #[arg(long, value_name = "ORIGIN", value_parser = parse_lens_origin)]
     pub allow_origin: Vec<String>,
+}
+
+/// clap `value_parser` for `--allow-origin`: an Origin header is `scheme://host[:port]` with no
+/// path, query, or fragment. A trailing slash is normalized away; anything else that would
+/// silently never match the header is rejected at parse time.
+fn parse_lens_origin(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let normalized = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    let Some((scheme, authority)) = normalized.split_once("://") else {
+        return Err(format!("origin `{raw}` must look like scheme://host[:port]"));
+    };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return Err(format!("origin scheme must be http or https: `{raw}`"));
+    }
+    if authority.is_empty() || authority.contains(['/', '?', '#']) {
+        return Err(format!("origin must not contain a path, query, or fragment: `{raw}`"));
+    }
+    Ok(normalized.to_string())
 }
 
 #[derive(Debug, Args)]
