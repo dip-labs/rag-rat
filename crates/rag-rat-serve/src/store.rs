@@ -115,7 +115,6 @@ impl RepoEntry {
             },
             Err(error) => return Err(classify_open(&error)),
         };
-        assert_index_present(&db, &self.repository_root)?;
         Ok(db)
     }
 
@@ -148,7 +147,10 @@ impl RepoEntry {
                 .map_err(|error| classify_open(&error));
             let is_scoped_ok = scoped.is_ok();
             let outcome = match scoped {
-                Ok(()) => self.verify_scope(&db, worktree_root).and_then(|()| work(&db)),
+                Ok(()) => self
+                    .verify_scope(&db, worktree_root)
+                    .and_then(|()| assert_index_present(&db, &self.repository_root))
+                    .and_then(|()| work(&db)),
                 Err(error) => Err(error),
             };
             match outcome {

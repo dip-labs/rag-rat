@@ -942,3 +942,79 @@ async fn concurrent_writes_across_repos_and_worktrees_succeed_without_sqlite_bus
     let stats = server.shutdown().await;
     assert_eq!(stats.leaked_tasks, 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dirty_overlay_only_target_file_preserves_valid_index_scope() {
+    let server = start().await;
+    let mut client = Client::connect(server.local_addr()).await.unwrap();
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let repo_root = temp_dir.path().to_str().unwrap();
+
+    std::process::Command::new("git").args(["init", repo_root]).output().expect("git init");
+    std::process::Command::new("git")
+        .args(["-C", repo_root, "config", "user.name", "Test"])
+        .output()
+        .expect("git config user.name");
+    std::process::Command::new("git")
+        .args(["-C", repo_root, "config", "user.email", "test@example.com"])
+        .output()
+        .expect("git config user.email");
+
+    let src_dir = temp_dir.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let file_path = src_dir.join("lib.rs");
+    std::fs::write(&file_path, "pub fn original_symbol() {}\n").unwrap();
+
+    std::process::Command::new("git")
+        .args(["-C", repo_root, "add", "."])
+        .output()
+        .expect("git add");
+    std::process::Command::new("git")
+        .args(["-C", repo_root, "commit", "-m", "initial commit"])
+        .output()
+        .expect("git commit");
+
+    let req = Client::request(1, "index.changed", Some(repo_root), None, json!({}));
+    let res = client.call(&req).await.unwrap();
+    assert!(res.error.is_none(), "index.changed failed: {:?}", res.error);
+
+    let req =
+        Client::request(2, "symbol", Some(repo_root), None, json!({ "name": "original_symbol" }));
+    let res = client.call(&req).await.unwrap();
+    let candidates = ok(&res)["candidates"].as_array().unwrap().clone();
+    assert_eq!(candidates.len(), 1, "must find original_symbol");
+
+    std::fs::write(&file_path, "pub fn updated_symbol() {}\n").unwrap();
+
+    let req = Client::request(
+        3,
+        "index.paths",
+        Some(repo_root),
+        None,
+        json!({ "paths": ["src/lib.rs"] }),
+    );
+    let res = client.call(&req).await.unwrap();
+    let index_res = ok(&res);
+    assert!(
+        index_res["indexed_files"].as_i64().unwrap_or(0) > 0
+            || index_res["count"].as_i64().unwrap_or(0) > 0,
+        "index.paths response must report an indexed file, got {index_res:?}"
+    );
+
+    let req =
+        Client::request(4, "symbol", Some(repo_root), None, json!({ "name": "updated_symbol" }));
+    let res = client.call(&req).await.unwrap();
+    let updated_candidates = ok(&res)["candidates"].as_array().unwrap().clone();
+    assert_eq!(updated_candidates.len(), 1, "updated_symbol must be readable");
+
+    let req =
+        Client::request(5, "symbol", Some(repo_root), None, json!({ "name": "original_symbol" }));
+    let res = client.call(&req).await.unwrap();
+    let old_candidates = ok(&res)["candidates"].as_array().unwrap().clone();
+    assert_eq!(old_candidates.len(), 0, "original_symbol must be absent");
+
+    drop(client);
+    let stats = server.shutdown().await;
+    assert_eq!(stats.leaked_tasks, 0);
+}
