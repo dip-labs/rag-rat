@@ -176,7 +176,8 @@ pub(crate) struct ServeArgs {
     /// Path to a 0600 file holding the secret authentication token.
     #[arg(long)]
     pub auth_token_file: Option<PathBuf>,
-    /// Path to write the ready handshake JSON record containing address, PID, and protocol version.
+    /// Path to write the ready handshake JSON record containing address, PID, and protocol
+    /// version.
     #[arg(long)]
     pub ready_file: Option<PathBuf>,
     /// Maximum concurrent client connections.

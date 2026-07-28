@@ -468,9 +468,8 @@ fn run_mcp(explicit: Option<&str>, json: bool) -> anyhow::Result<()> {
 /// Shutdown is graceful: `SIGINT`/`SIGTERM` (Ctrl-C on every platform) stops the listener, lets
 /// in-flight requests finish under their own deadlines, and closes the pooled SQLite handles.
 fn read_and_validate_auth_token_file(path: &Path) -> anyhow::Result<String> {
-    let meta = fs::symlink_metadata(path).map_err(|err| {
-        anyhow::anyhow!("cannot read auth token file {}: {err}", path.display())
-    })?;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| anyhow::anyhow!("cannot read auth token file {}: {err}", path.display()))?;
 
     if meta.file_type().is_symlink() {
         anyhow::bail!("auth token file {} must not be a symlink", path.display());
