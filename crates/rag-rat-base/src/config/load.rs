@@ -339,6 +339,53 @@ impl Config {
             allow_empty: false,
         }
     }
+
+    /// A minimal config for `rag-rat serve` on a repository without a `rag-rat.toml`.
+    /// Points `database` to the daemon-owned shared store, configures Rust target bindings
+    /// scanning from root (`.`) to include all Rust sources across Cargo workspaces (root src
+    /// and nested workspace members such as `crates/*/src`), while excluding `.git`, `target`,
+    /// `.cache`, `cache`, and `generated` directories according to a deterministic documented rule,
+    /// and sets `allow_empty: true` so the repository can be indexed cleanly.
+    pub fn minimal_for_serve(database: PathBuf, root: PathBuf) -> Self {
+        let targets = vec![ResolvedTarget {
+            name: "rust".to_string(),
+            language: Language::Rust,
+            directories: vec![PathBuf::from(".")],
+            include: Language::Rust.default_include_globs(),
+            exclude: vec![
+                "**/.git/**".to_string(),
+                "**/target/**".to_string(),
+                "**/.cache/**".to_string(),
+                "**/cache/**".to_string(),
+                "**/generated/**".to_string(),
+            ],
+            kind: TargetKind::Source,
+        }];
+
+        Self {
+            root,
+            database,
+            targets,
+            llm: LlmConfig {
+                embedding: EmbeddingConfig::default(),
+                dream: DreamLlmConfig::default(),
+                distill: DistillLlmConfig::default(),
+            },
+            watch: WatchConfig::default(),
+            log: LogConfig::default(),
+            version_check: VersionCheckConfig::default(),
+            oracle: OracleConfig::default(),
+            search: SearchConfig::default(),
+            memory: MemoryConfig::default(),
+            trackers: Vec::new(),
+            papertrail: PapertrailConfig::default(),
+            sync: SyncConfig::default(),
+            repo_id_override: None,
+            database_key_pinned: false,
+            source_root_reanchored_from: None,
+            allow_empty: true,
+        }
+    }
 }
 
 /// The MAIN worktree's parsed config, when one exists — the governing side of `Config::load`'s

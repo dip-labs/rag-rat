@@ -108,7 +108,7 @@ pub fn worktree_root(path: &Path) -> Option<PathBuf> {
     Some(workdir.canonicalize().unwrap_or_else(|_| workdir.to_path_buf()))
 }
 
-pub(crate) fn main_worktree_root(root: &Path) -> Option<PathBuf> {
+pub fn main_worktree_root(root: &Path) -> Option<PathBuf> {
     let repo = crate::repo_discover::discover_repo(root).ok()?;
     let common_dir = repo.common_dir().canonicalize().ok()?;
     // Only the standard `<main>/.git` layout maps cleanly to a main worktree root.

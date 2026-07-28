@@ -2028,10 +2028,10 @@ fn remote_block_on_a_non_transformer_model_is_rejected() {
     // installs/provisions anything. Selectors are the HF-path model_ids now.
     for model in ["minishlab/potion-retrieval-32M", "embedding-hash", "none"] {
         let raw: RawConfig = toml::from_str(&format!(
-                "[index]\nroot = \".\"\n\n[llm.embedding]\nmodel = \
+            "[index]\nroot = \".\"\n\n[llm.embedding]\nmodel = \
                  \"{model}\"\n\n[llm.embedding.remote]\nmodel = \"all-minilm\"\nendpoint = \
                  \"http://localhost:11434\"\n"
-            ))
+        ))
         .unwrap();
         let err = LlmConfig::try_from(raw.llm).unwrap_err();
         assert!(
@@ -2090,10 +2090,10 @@ fn remote_block_with_a_transformer_model_is_accepted() {
         "jinaai/jina-embeddings-v2-base-code",
     ] {
         let raw: RawConfig = toml::from_str(&format!(
-                "[index]\nroot = \".\"\n\n[llm.embedding]\nmodel = \
+            "[index]\nroot = \".\"\n\n[llm.embedding]\nmodel = \
                  \"{model}\"\n\n[llm.embedding.remote]\nmodel = \"all-minilm\"\nendpoint = \
                  \"http://localhost:11434\"\n"
-            ))
+        ))
         .unwrap();
         assert!(
             LlmConfig::try_from(raw.llm).is_ok(),

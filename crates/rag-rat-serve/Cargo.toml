@@ -1,0 +1,35 @@
+[package]
+name = "rag-rat-serve"
+version.workspace = true
+description = "Loopback-only TCP daemon serving rag-rat repository intelligence over a length-prefixed JSON protocol."
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+rag-rat-base.workspace = true
+rag-rat-core = { workspace = true }
+rag-rat-db.workspace = true
+rag-rat-query.workspace = true
+anyhow.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "io-util", "time", "macros", "rt-multi-thread"] }
+sha2.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+default = []
+fastembed = ["rag-rat-core/fastembed"]
+model2vec = ["rag-rat-core/model2vec"]
