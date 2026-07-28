@@ -183,9 +183,9 @@ pub enum ConfigError {
 
 pub use discovery::{
     default_database_path, default_legacy_database_path, discover_config_path,
-    linked_worktree_main_root, nearest_config_at_or_above, worktree_root,
+    linked_worktree_main_root, main_worktree_root, nearest_config_at_or_above, worktree_root,
 };
-pub(crate) use discovery::{main_worktree_root, normalize_existing_dir, resolve_default_database};
+pub(crate) use discovery::{normalize_existing_dir, resolve_default_database};
 #[cfg(test)]
 pub(crate) use load::{anchor_root_to_main_worktree, resolve_targets};
 pub(crate) use raw::{RawConfig, RawTarget, resolve_relative_cookbook_path};

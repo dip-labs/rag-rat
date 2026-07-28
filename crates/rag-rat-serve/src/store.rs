@@ -212,7 +212,7 @@ fn assert_index_present(db: &IndexDatabase, repository_root: &Path) -> Result<()
     Err(ServeError::new(
         ErrorCode::IndexMissing,
         format!(
-            "the consolidated store holds no indexed files for {}; run `rag-rat index` there",
+            "the index holds no files for {}; run `index.changed` to index it",
             repository_root.display()
         ),
     ))
@@ -220,14 +220,16 @@ fn assert_index_present(db: &IndexDatabase, repository_root: &Path) -> Result<()
 
 /// The per-repo cache plus the index-operation coalescer.
 pub struct Store {
+    pub database: PathBuf,
     repos: std::sync::Mutex<HashMap<PathBuf, Arc<RepoEntry>>>,
     max_idle_per_repo: usize,
     flights: Flights,
 }
 
 impl Store {
-    pub fn new(max_idle_per_repo: usize) -> Arc<Self> {
+    pub fn new(database: PathBuf, max_idle_per_repo: usize) -> Arc<Self> {
         Arc::new(Self {
+            database,
             repos: std::sync::Mutex::new(HashMap::new()),
             max_idle_per_repo: max_idle_per_repo.max(1),
             flights: Flights::default(),
@@ -244,28 +246,17 @@ impl Store {
                 format!("repository_root must be absolute, got {repository_root}"),
             ));
         }
-        let root = raw.canonicalize().map_err(|error| {
+        let canonical_raw = raw.canonicalize().map_err(|error| {
             ServeError::new(
                 ErrorCode::RepositoryNotFound,
                 format!("cannot resolve repository_root {repository_root}: {error}"),
             )
         })?;
+        let root = rag_rat_base::config::main_worktree_root(&canonical_raw).unwrap_or(canonical_raw);
         if let Some(entry) = self.repos.lock().expect("serve repo cache poisoned").get(&root) {
             return Ok(Arc::clone(entry));
         }
-        let config_path = rag_rat_base::config::discover_config_path(&root);
-        if !config_path.exists() {
-            return Err(ServeError::new(
-                ErrorCode::RepositoryNotFound,
-                format!("no rag-rat.toml governs {}; run `rag-rat init` there", root.display()),
-            ));
-        }
-        let config = Config::load(&config_path).map_err(|error| {
-            ServeError::new(
-                ErrorCode::RepositoryNotFound,
-                format!("cannot load {}: {error}", config_path.display()),
-            )
-        })?;
+        let config = Config::minimal_for_serve(self.database.clone(), root.clone());
         let entry = Arc::new(RepoEntry {
             repository_root: root.clone(),
             config,

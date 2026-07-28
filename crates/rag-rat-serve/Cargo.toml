@@ -17,6 +17,7 @@ rag-rat-core = { workspace = true }
 rag-rat-db.workspace = true
 rag-rat-query.workspace = true
 anyhow.workspace = true
+libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["net", "sync", "io-util", "time", "macros", "rt-multi-thread"] }

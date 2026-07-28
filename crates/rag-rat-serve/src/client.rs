@@ -70,6 +70,18 @@ impl Client {
         worktree_root: Option<&str>,
         params: Value,
     ) -> Value {
+        Self::request_with_auth(id, method, None, repository_root, worktree_root, params)
+    }
+
+    /// Build a well-formed request envelope with optional authentication token.
+    pub fn request_with_auth(
+        id: impl Into<RequestId>,
+        method: &str,
+        auth_token: Option<&str>,
+        repository_root: Option<&str>,
+        worktree_root: Option<&str>,
+        params: Value,
+    ) -> Value {
         let mut request = json!({
             "protocol_version": PROTOCOL_VERSION,
             "id": id.into(),
@@ -77,6 +89,9 @@ impl Client {
             "params": params,
         });
         let object = request.as_object_mut().expect("request literal is an object");
+        if let Some(token) = auth_token {
+            object.insert("auth_token".to_string(), json!(token));
+        }
         if let Some(root) = repository_root {
             object.insert("repository_root".to_string(), json!(root));
         }

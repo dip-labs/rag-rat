@@ -467,10 +467,61 @@ fn run_mcp(explicit: Option<&str>, json: bool) -> anyhow::Result<()> {
 ///
 /// Shutdown is graceful: `SIGINT`/`SIGTERM` (Ctrl-C on every platform) stops the listener, lets
 /// in-flight requests finish under their own deadlines, and closes the pooled SQLite handles.
+fn read_and_validate_auth_token_file(path: &Path) -> anyhow::Result<String> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        anyhow::anyhow!("cannot read auth token file {}: {err}", path.display())
+    })?;
+
+    if meta.file_type().is_symlink() {
+        anyhow::bail!("auth token file {} must not be a symlink", path.display());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let current_uid = unsafe { libc::getuid() };
+        if meta.uid() != current_uid {
+            anyhow::bail!("auth token file {} is owned by a foreign user", path.display());
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            anyhow::bail!(
+                "auth token file {} must have 0600 permissions (got 0{:o})",
+                path.display(),
+                mode
+            );
+        }
+    }
+
+    let contents = fs::read_to_string(path)?;
+    let token = contents.trim().to_string();
+    if token.is_empty() {
+        anyhow::bail!("auth token file {} is empty", path.display());
+    }
+    Ok(token)
+}
+
+/// Run the loopback query daemon. Deliberately CONFIG-LESS at startup: one daemon serves every
+/// registered repository, resolving (and caching) a config per request from the client's
+/// `repository_root`, so it starts anywhere — including outside a rag-rat checkout.
+///
+/// Shutdown is graceful: `SIGINT`/`SIGTERM` (Ctrl-C on every platform) stops the listener, lets
+/// in-flight requests finish under their own deadlines, and closes the pooled SQLite handles.
 fn run_serve(args: &crate::cli::ServeArgs) -> anyhow::Result<()> {
     let addr = rag_rat_serve::parse_loopback_addr(&args.addr)?;
+    let auth_token = match &args.auth_token_file {
+        Some(file) => Some(read_and_validate_auth_token_file(file)?),
+        None => anyhow::bail!("--auth-token-file <PATH> is required for rag-rat serve"),
+    };
+    let database = args.database.clone().unwrap_or_else(|| {
+        rag_rat_base::data_dir::global_database_path()
+            .unwrap_or_else(|| PathBuf::from("rag-rat-serve.sqlite"))
+    });
     let options = rag_rat_serve::ServeOptions {
         addr,
+        database,
+        auth_token,
+        ready_file: args.ready_file.clone(),
         max_connections: args.max_connections.max(1),
         max_inflight_per_connection: args.max_inflight.max(1),
         request_deadline: std::time::Duration::from_millis(args.request_timeout_ms.max(1)),

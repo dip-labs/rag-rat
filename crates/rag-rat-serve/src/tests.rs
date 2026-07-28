@@ -71,6 +71,7 @@ fn retryable_and_terminal_error_classes_are_closed() {
         ErrorCode::WorktreeInvalid,
         ErrorCode::IndexMissing,
         ErrorCode::Cancelled,
+        ErrorCode::Unauthorized,
     ] {
         assert!(!code.retryable(), "{code} must not be retryable");
     }

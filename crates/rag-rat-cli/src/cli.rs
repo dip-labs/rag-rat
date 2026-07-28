@@ -170,6 +170,15 @@ pub(crate) struct ServeArgs {
     /// the kernel for a free port, printed on startup.
     #[arg(long, default_value = "127.0.0.1:7717")]
     pub addr: String,
+    /// Path to the daemon-owned shared SQLite database file.
+    #[arg(long)]
+    pub database: Option<PathBuf>,
+    /// Path to a 0600 file holding the secret authentication token.
+    #[arg(long)]
+    pub auth_token_file: Option<PathBuf>,
+    /// Path to write the ready handshake JSON record containing address, PID, and protocol version.
+    #[arg(long)]
+    pub ready_file: Option<PathBuf>,
     /// Maximum concurrent client connections.
     #[arg(long, default_value_t = 64)]
     pub max_connections: usize,

@@ -339,6 +339,50 @@ impl Config {
             allow_empty: false,
         }
     }
+
+    /// A minimal config for `rag-rat serve` on a repository without a `rag-rat.toml`.
+    /// Points `database` to the daemon-owned shared store, configures Rust target bindings
+    /// for existing source trees, and sets `allow_empty: true` so the repository can be indexed cleanly.
+    pub fn minimal_for_serve(database: PathBuf, root: PathBuf) -> Self {
+        let mut targets = Vec::new();
+        let src_dir = if root.join("src").is_dir() {
+            PathBuf::from("src")
+        } else {
+            PathBuf::from(".")
+        };
+        targets.push(ResolvedTarget {
+            name: "rust".to_string(),
+            language: Language::Rust,
+            directories: vec![src_dir],
+            include: Language::Rust.default_include_globs(),
+            exclude: Vec::new(),
+            kind: TargetKind::Source,
+        });
+
+        Self {
+            root,
+            database,
+            targets,
+            llm: LlmConfig {
+                embedding: EmbeddingConfig::default(),
+                dream: DreamLlmConfig::default(),
+                distill: DistillLlmConfig::default(),
+            },
+            watch: WatchConfig::default(),
+            log: LogConfig::default(),
+            version_check: VersionCheckConfig::default(),
+            oracle: OracleConfig::default(),
+            search: SearchConfig::default(),
+            memory: MemoryConfig::default(),
+            trackers: Vec::new(),
+            papertrail: PapertrailConfig::default(),
+            sync: SyncConfig::default(),
+            repo_id_override: None,
+            database_key_pinned: false,
+            source_root_reanchored_from: None,
+            allow_empty: true,
+        }
+    }
 }
 
 /// The MAIN worktree's parsed config, when one exists — the governing side of `Config::load`'s

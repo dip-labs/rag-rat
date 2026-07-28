@@ -65,6 +65,8 @@ async fn fifteen_clients_drive_three_hundred_mixed_reads_over_two_repos_and_two_
     assert!(fixture.store.exists(), "all four checkouts share ONE consolidated store");
 
     let server = rag_rat_serve::serve(ServeOptions {
+        database: fixture.store.clone(),
+        allow_unauthenticated_for_testing: true,
         // Deliberately generous: the point of the test is concurrency correctness, not timing.
         request_deadline: Duration::from_secs(120),
         max_connections: 32,
@@ -99,7 +101,7 @@ async fn fifteen_clients_drive_three_hundred_mixed_reads_over_two_repos_and_two_
                     &scopes[(client_index + request_index) % scopes.len()];
                 let alpha = *repository_root == scopes[0].0;
                 let (method, params) = read_plan(client_index * 7 + request_index, alpha);
-                let id = (client_index * 1000 + request_index) as i64;
+                let id = (client_index * 1000 + request_index + 1) as i64;
                 let envelope = Client::request(
                     id,
                     method,

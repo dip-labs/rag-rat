@@ -170,6 +170,8 @@ pub enum ErrorCode {
     RepositoryNotFound,
     /// `worktree_root` is not a linked worktree of `repository_root`'s repository.
     WorktreeInvalid,
+    /// Authentication token is missing or invalid.
+    Unauthorized,
     /// The consolidated store has no usable index for this repository yet.
     IndexMissing,
     /// The index exists but its schema is behind/ahead of this binary, so it cannot be read.
@@ -206,6 +208,7 @@ impl ErrorCode {
             Self::InvalidParams => "invalid_params",
             Self::RepositoryNotFound => "repository_not_found",
             Self::WorktreeInvalid => "worktree_invalid",
+            Self::Unauthorized => "unauthorized",
             Self::IndexMissing => "index_missing",
             Self::IndexStale => "index_stale",
             Self::NotFound => "not_found",
@@ -299,11 +302,14 @@ pub fn classify_internal(error: &anyhow::Error) -> ServeError {
 /// TYPED parameter struct by the handler — a missing/loose field then fails as
 /// [`ErrorCode::InvalidParams`] with the exact serde message, instead of one blanket envelope
 /// error.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RawRequest {
     pub protocol_version: String,
     pub id: RequestId,
     pub method: String,
+    #[serde(default)]
+    pub auth_token: Option<String>,
     #[serde(default)]
     pub repository_root: Option<String>,
     #[serde(default)]
@@ -314,6 +320,21 @@ pub struct RawRequest {
     /// server default.
     #[serde(default)]
     pub deadline_ms: Option<u64>,
+}
+
+impl fmt::Debug for RawRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RawRequest")
+            .field("protocol_version", &self.protocol_version)
+            .field("id", &self.id)
+            .field("method", &self.method)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "[REDACTED]"))
+            .field("repository_root", &self.repository_root)
+            .field("worktree_root", &self.worktree_root)
+            .field("params", &self.params)
+            .field("deadline_ms", &self.deadline_ms)
+            .finish()
+    }
 }
 
 /// The response envelope. Exactly one of `result` / `error` is present; `id` is `null` only when

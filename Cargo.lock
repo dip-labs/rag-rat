@@ -5162,6 +5162,7 @@ name = "rag-rat-serve"
 version = "0.21.1"
 dependencies = [
  "anyhow",
+ "libc",
  "rag-rat-base",
  "rag-rat-core",
  "rag-rat-db",

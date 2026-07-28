@@ -423,14 +423,20 @@ pub fn dispatch_read(
 }
 
 /// The coalescing key for an index request. Two requests share a pass iff they name the same repo
-/// AND the same canonical work — so a burst of `index.changed` on one repo becomes ONE pass, while
-/// two different `index.paths` sets stay independent.
-pub fn index_flight_key(repo: &RepoEntry, method: Method, paths: &[String]) -> String {
+/// AND worktree AND the same canonical work — so a burst of `index.changed` on one repo/worktree
+/// becomes ONE pass, while two different `index.paths` sets stay independent.
+pub fn index_flight_key(
+    repo: &RepoEntry,
+    worktree_root: Option<&std::path::Path>,
+    method: Method,
+    paths: &[String],
+) -> String {
+    let wt = worktree_root.map(crate::store::worktree_id_of).unwrap_or_default();
     match method {
         Method::IndexPaths => {
-            format!("{}\u{1}paths\u{1}{}", repo.repository_root.display(), paths.join("\u{2}"))
+            format!("{}\u{1}{}\u{1}paths\u{1}{}", repo.repository_root.display(), wt, paths.join("\u{2}"))
         },
-        _ => format!("{}\u{1}changed", repo.repository_root.display()),
+        _ => format!("{}\u{1}{}\u{1}changed", repo.repository_root.display(), wt),
     }
 }
 
@@ -449,39 +455,60 @@ pub fn index_paths_for(method: Method, params: Option<Value>) -> Result<Vec<Stri
     }
 }
 
-/// Run an index pass. BASE-scoped by construction: a pass writes through the repo's governing
-/// config and takes the repo write lock, so it must not be pointed at a linked worktree's overlay
-/// (only `index_worktree_overlay` may maintain that). A request naming a linked worktree is refused
-/// rather than silently reindexing main under the worktree's id.
+/// Run an index pass.
+/// If `ctx.worktree_root` names a validated linked worktree, calls the worktree overlay APIs
+/// (`index_worktree_overlay` / `index_worktree_overlay_paths`). Otherwise, indexes the base scope.
 pub fn run_index(
     ctx: &MethodContext,
     method: Method,
     paths: &[String],
 ) -> Result<Value, ServeError> {
-    if let Some(worktree) = ctx.worktree_root.as_deref() {
-        let base = crate::store::worktree_id_of(&ctx.repo.config.root);
-        let requested = crate::store::worktree_id_of(worktree);
-        if base != requested {
-            return Err(ServeError::new(
-                ErrorCode::InvalidParams,
-                format!(
-                    "index methods are base-scoped; drop worktree_root ({}) and address the \
-                     repository at {}",
-                    worktree.display(),
-                    ctx.repo.repository_root.display()
-                ),
-            ));
-        }
-    }
     let config = &ctx.repo.config;
-    let db = match method {
-        Method::IndexPaths => {
-            let owned: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-            IndexDatabase::index_paths(config, &owned)
-        },
-        _ => IndexDatabase::index_changed(config),
+    let is_linked_worktree = match ctx.worktree_root.as_deref() {
+        Some(wt) => crate::store::worktree_id_of(&ctx.repo.config.root) != crate::store::worktree_id_of(wt),
+        None => false,
+    };
+
+    let mut db = if is_linked_worktree {
+        let wt_root = ctx.worktree_root.as_ref().unwrap();
+        let mut handle = IndexDatabase::open_config(config)
+            .map_err(|error| classify_internal(&error))?;
+        match method {
+            Method::IndexPaths => {
+                let owned: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+                handle
+                    .index_worktree_overlay_paths(
+                        config,
+                        wt_root,
+                        &owned,
+                        rag_rat_core::index::OverlayLogicalRebuild::Inline,
+                        &mut |_| {},
+                    )
+                    .map_err(|error| classify_internal(&error))?;
+            },
+            _ => {
+                handle
+                    .index_worktree_overlay(config, wt_root, &mut |_| {})
+                    .map_err(|error| classify_internal(&error))?;
+            },
+        }
+        handle
+    } else {
+        match method {
+            Method::IndexPaths => {
+                let owned: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+                IndexDatabase::index_paths(config, &owned)
+            },
+            _ => IndexDatabase::index_changed(config),
+        }
+        .map_err(|error| classify_internal(&error))?
+    };
+
+    // Make sure the active context matches the requested scope (for linked worktree or base)
+    if let Some(wt) = ctx.worktree_root.as_deref() {
+        let _ = db.use_worktree_scope(&config.root, Some(wt));
     }
-    .map_err(|error| classify_internal(&error))?;
+
     // A pass may flip the repo's live files generation; a pooled read handle pinned the previous
     // one at open, so drop the idle pool and let the next reader open on the new generation.
     ctx.repo.flush_idle();
@@ -490,13 +517,7 @@ pub fn run_index(
         .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
         .map_err(|error| ServeError::new(ErrorCode::Internal, error.to_string()))?;
     Ok(json!({
-        "scope": {
-            "repository_root": ctx.repo.repository_root.display().to_string(),
-            "repo_id": db.active_repo_id,
-            "worktree_id": db.active_worktree_id,
-            "commit": db.active_commit_sha,
-            "generation": db.active_generation,
-        },
+        "scope": scope_value(ctx, &db),
         "method": method.as_wire_str(),
         "paths": paths,
         "indexed_files": files,

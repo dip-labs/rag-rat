@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 use crate::common::fixture;
 
 async fn start() -> ServerHandle {
+    let fix = fixture();
     rag_rat_serve::serve(ServeOptions {
+        database: fix.store.clone(),
+        allow_unauthenticated_for_testing: true,
         request_deadline: Duration::from_secs(60),
         ..Default::default()
     })
@@ -440,6 +443,7 @@ async fn a_truncated_frame_times_out_instead_of_parking_the_connection_forever()
     // A client that declares more bytes than it sends would otherwise park the reader forever — one
     // short write per connection is all it takes to leak them.
     let server = rag_rat_serve::serve(ServeOptions {
+        allow_unauthenticated_for_testing: true,
         frame_completion_timeout: Duration::from_millis(150),
         ..Default::default()
     })
@@ -466,7 +470,7 @@ async fn many_in_flight_ids_on_one_connection_come_back_intact() {
 
     // Pipeline every id BEFORE reading any response, so results interleave on the wire.
     let mut expected = Vec::new();
-    for id in 0..24i64 {
+    for id in 1..=24i64 {
         let (method, params) = match id % 4 {
             0 => ("symbol", json!({ "name": "warm_cache" })),
             1 => ("outline", json!({ "path": "src/store.rs" })),
@@ -576,6 +580,8 @@ async fn a_one_millisecond_deadline_surfaces_as_deadline_exceeded() {
 async fn a_per_connection_inflight_cap_sheds_load_instead_of_queueing() {
     let fixture = fixture();
     let server = rag_rat_serve::serve(ServeOptions {
+        database: fixture.store.clone(),
+        allow_unauthenticated_for_testing: true,
         max_inflight_per_connection: 1,
         request_deadline: Duration::from_secs(60),
         ..Default::default()
@@ -585,7 +591,7 @@ async fn a_per_connection_inflight_cap_sheds_load_instead_of_queueing() {
     let mut client = Client::connect(server.local_addr()).await.unwrap();
     let root = fixture.alpha_root();
 
-    for id in 0..6i64 {
+    for id in 1..=6i64 {
         client.send(&request(id, "status", Some(&root), None, json!({}))).await.unwrap();
     }
     let mut overloaded = 0;
@@ -618,7 +624,7 @@ async fn duplicate_index_changed_requests_coalesce_onto_one_pass() {
         let root = root.clone();
         joins.push(tokio::spawn(async move {
             client
-                .call(&request(index as i64, "index.changed", Some(&root), None, json!({})))
+                .call(&request(index as i64 + 1, "index.changed", Some(&root), None, json!({})))
                 .await
                 .unwrap()
         }));
@@ -642,7 +648,7 @@ async fn duplicate_index_changed_requests_coalesce_onto_one_pass() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn index_methods_refuse_a_linked_worktree_scope() {
+async fn index_paths_on_linked_worktree_updates_worktree_overlay() {
     let fixture = fixture();
     let server = start().await;
     let mut client = Client::connect(server.local_addr()).await.unwrap();
@@ -657,20 +663,9 @@ async fn index_methods_refuse_a_linked_worktree_scope() {
         ))
         .await
         .unwrap();
-    assert_eq!(error_code(&response), "invalid_params");
-
-    // Base-scoped, the same request succeeds.
-    let response = client
-        .call(&request(
-            2,
-            "index.paths",
-            Some(&fixture.alpha_root()),
-            None,
-            json!({ "paths": ["src/cache.rs"] }),
-        ))
-        .await
-        .unwrap();
-    assert!(ok(&response)["indexed_files"].as_i64().unwrap() > 0);
+    let res = ok(&response);
+    assert!(res["indexed_files"].as_i64().unwrap() > 0);
+    assert_eq!(res["scope"]["worktree_id"], json!(fixture.alpha_worktree.display().to_string()));
 
     drop(client);
     let stats = server.shutdown().await;
@@ -685,7 +680,7 @@ async fn a_dropped_connection_cancels_its_in_flight_work() {
 
     {
         let mut client = Client::connect(server.local_addr()).await.unwrap();
-        for id in 0..8i64 {
+        for id in 1..=8i64 {
             client.send(&request(id, "status", Some(&root), None, json!({}))).await.unwrap();
         }
         // Drop WITHOUT reading a single response.
@@ -745,7 +740,7 @@ async fn one_daemon_serves_both_repositories_without_a_process_or_open_per_reque
     let server = start().await;
     let mut client = Client::connect(server.local_addr()).await.unwrap();
 
-    for id in 0..40i64 {
+    for id in 1..=40i64 {
         let (root, symbol) = if id % 2 == 0 {
             (fixture.alpha_root(), "warm_cache")
         } else {
@@ -767,4 +762,116 @@ async fn one_daemon_serves_both_repositories_without_a_process_or_open_per_reque
         "expected pooled handles, opened {}",
         stats.opened_index_handles
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_token_required_and_validated_on_all_methods() {
+    let fixture = fixture();
+    let secret = "secret_token_12345";
+    let server = rag_rat_serve::serve(ServeOptions {
+        database: fixture.store.clone(),
+        auth_token: Some(secret.to_string()),
+        allow_unauthenticated_for_testing: false,
+        ..Default::default()
+    })
+    .await
+    .expect("bind daemon with auth");
+
+    let mut client = Client::connect(server.local_addr()).await.unwrap();
+
+    // 1. Missing auth_token
+    let req = Client::request(1, "health", None, None, json!({}));
+    let res = client.call(&req).await.unwrap();
+    assert_eq!(error_code(&res), "unauthorized");
+
+    // 2. Wrong auth_token
+    let req = Client::request_with_auth(2, "health", Some("wrong_token"), None, None, json!({}));
+    let res = client.call(&req).await.unwrap();
+    assert_eq!(error_code(&res), "unauthorized");
+
+    // 3. Correct auth_token on health
+    let req = Client::request_with_auth(3, "health", Some(secret), None, None, json!({}));
+    let res = client.call(&req).await.unwrap();
+    assert_eq!(ok(&res)["status"], json!("ok"));
+
+    // 4. Correct auth_token on status with repo
+    let req = Client::request_with_auth(
+        4,
+        "status",
+        Some(secret),
+        Some(&fixture.alpha_root()),
+        None,
+        json!({}),
+    );
+    let res = client.call(&req).await.unwrap();
+    assert_eq!(ok(&res)["scope"]["repository_root"], json!(fixture.alpha_root()));
+
+    // 5. Correct auth_token on cancel
+    let req = Client::request_with_auth(5, "cancel", Some(secret), None, None, json!({ "target_id": 4 }));
+    let res = client.call(&req).await.unwrap();
+    assert!(ok(&res).get("cancelled").is_some());
+
+    drop(client);
+    let stats = server.shutdown().await;
+    assert_eq!(stats.leaked_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ready_file_lifecycle_and_security_validation() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let ready_path = temp_dir.path().join("daemon.ready");
+
+    let server = rag_rat_serve::serve(ServeOptions {
+        allow_unauthenticated_for_testing: true,
+        ready_file: Some(ready_path.clone()),
+        ..Default::default()
+    })
+    .await
+    .expect("bind daemon with ready_file");
+
+    assert!(ready_path.exists(), "ready file must be created on bind");
+    let content = std::fs::read_to_string(&ready_path).unwrap();
+    let val: Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(val["address"], json!(server.local_addr().to_string()));
+    assert_eq!(val["port"], json!(server.local_addr().port()));
+    assert_eq!(val["pid"], json!(std::process::id()));
+    assert_eq!(val["protocol_version"], json!(PROTOCOL_VERSION));
+
+    let stats = server.shutdown().await;
+    assert_eq!(stats.leaked_tasks, 0);
+    assert!(!ready_path.exists(), "ready file must be removed on graceful exit");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn numeric_request_id_validation_rejects_non_positive() {
+    let server = start().await;
+    let mut client = Client::connect(server.local_addr()).await.unwrap();
+
+    for bad_id in [0i64, -1i64, -100i64] {
+        let req = Client::request(bad_id, "health", None, None, json!({}));
+        let res = client.call(&req).await.unwrap();
+        assert_eq!(error_code(&res), "invalid_request");
+    }
+
+    drop(client);
+    let stats = server.shutdown().await;
+    assert_eq!(stats.leaked_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unlinked_worktree_rejected_with_typed_error() {
+    let fixture = fixture();
+    let server = start().await;
+    let mut client = Client::connect(server.local_addr()).await.unwrap();
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let unlinked = temp_dir.path().to_str().unwrap();
+
+    let req = Client::request(1, "status", Some(&fixture.alpha_root()), Some(unlinked), json!({}));
+    let res = client.call(&req).await.unwrap();
+    assert_eq!(error_code(&res), "worktree_invalid");
+
+    drop(client);
+    let stats = server.shutdown().await;
+    assert_eq!(stats.leaked_tasks, 0);
 }

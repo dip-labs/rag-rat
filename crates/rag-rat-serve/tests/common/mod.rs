@@ -110,23 +110,9 @@ fn build() -> Fixture {
     git(&["worktree", "add", "-q", alpha_worktree.to_str().unwrap(), "-b", "feature"], &alpha);
     git(&["worktree", "add", "-q", beta_worktree.to_str().unwrap(), "-b", "feature"], &beta);
 
-    // The config is written AFTER the commit and left untracked, so the linked worktrees have no
-    // branch-local `rag-rat.toml`: config governance stays with main, which is what the daemon
-    // resolves from `repository_root`.
+    // ONE consolidated store, two repositories with no rag-rat.toml: configless global storage.
     for repo in [&alpha, &beta] {
-        write(
-            &repo.join("rag-rat.toml"),
-            &format!(
-                "[index]\nroot = \".\"\ndatabase = \"{}\"\n\n[target_bindings]\nrust = [\"src\"]\n",
-                store.display()
-            ),
-        );
-    }
-
-    // ONE consolidated store, two repositories: the whole point of the daemon's scope discipline.
-    for repo in [&alpha, &beta] {
-        let config = Config::load(repo.join("rag-rat.toml"))
-            .unwrap_or_else(|error| panic!("load {}: {error}", repo.display()));
+        let config = Config::minimal_for_serve(store.clone(), repo.to_path_buf());
         IndexDatabase::rebuild(&config)
             .unwrap_or_else(|error| panic!("index {}: {error:#}", repo.display()));
     }

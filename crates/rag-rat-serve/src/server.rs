@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -35,6 +36,10 @@ use crate::task::{Cancel, TaskTracker};
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
     pub addr: SocketAddr,
+    pub database: PathBuf,
+    pub auth_token: Option<String>,
+    pub allow_unauthenticated_for_testing: bool,
+    pub ready_file: Option<PathBuf>,
     /// Concurrent accepted connections. Beyond this the listener stops accepting (kernel backlog
     /// applies backpressure) rather than accepting-and-dropping.
     pub max_connections: usize,
@@ -61,6 +66,11 @@ impl Default for ServeOptions {
     fn default() -> Self {
         Self {
             addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            database: rag_rat_base::data_dir::global_database_path()
+                .unwrap_or_else(|| PathBuf::from("rag-rat-serve.sqlite")),
+            auth_token: None,
+            allow_unauthenticated_for_testing: false,
+            ready_file: None,
             max_connections: 64,
             max_inflight_per_connection: 32,
             request_deadline: Duration::from_secs(30),
@@ -101,6 +111,99 @@ fn ensure_loopback(ip: IpAddr) -> anyhow::Result<()> {
         anyhow::bail!("refusing to bind non-loopback address {ip}; rag-rat serve is loopback-only");
     }
     Ok(())
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let a_bytes = a.as_bytes();
+    let b_bytes = b.as_bytes();
+    if a_bytes.len() != b_bytes.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a_bytes.iter().zip(b_bytes.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn write_ready_file(ready_path: &std::path::Path, addr: SocketAddr) -> anyhow::Result<()> {
+    let parent = ready_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    if !parent.exists() {
+        anyhow::bail!("ready_file parent directory does not exist: {}", parent.display());
+    }
+    let parent_meta = std::fs::symlink_metadata(parent)?;
+    if parent_meta.file_type().is_symlink() {
+        anyhow::bail!("ready_file parent directory {} must not be a symlink", parent.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let current_uid = unsafe { libc::getuid() };
+        if parent_meta.uid() != current_uid {
+            anyhow::bail!("ready_file parent directory {} is owned by a foreign user", parent.display());
+        }
+    }
+
+    if ready_path.exists() {
+        let meta = std::fs::symlink_metadata(ready_path)?;
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("ready_file destination {} must not be a symlink", ready_path.display());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let current_uid = unsafe { libc::getuid() };
+            if meta.uid() != current_uid {
+                anyhow::bail!("ready_file destination {} is owned by a foreign user", ready_path.display());
+            }
+        }
+    }
+
+    let record = serde_json::json!({
+        "address": addr.to_string(),
+        "port": addr.port(),
+        "pid": std::process::id(),
+        "protocol_version": PROTOCOL_VERSION,
+    });
+    let payload = serde_json::to_vec_pretty(&record)?;
+
+    let tmp_path = ready_path.with_extension(format!("tmp.{}", std::process::id()));
+    {
+        use std::fs::OpenOptions;
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+
+        let mut file = options.open(&tmp_path)?;
+        use std::io::Write;
+        file.write_all(&payload)?;
+        file.flush()?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp_path, ready_path)?;
+    Ok(())
+}
+
+fn remove_ready_file(ready_path: &std::path::Path) {
+    if ready_path.exists() {
+        if let Ok(meta) = std::fs::symlink_metadata(ready_path) {
+            if !meta.file_type().is_symlink() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let current_uid = unsafe { libc::getuid() };
+                    if meta.uid() != current_uid {
+                        return;
+                    }
+                }
+                let _ = std::fs::remove_file(ready_path);
+            }
+        }
+    }
 }
 
 /// Shared, connection-independent server state.
@@ -162,6 +265,9 @@ impl ServerHandle {
                 "rag-rat serve: drain deadline elapsed with work still in flight"
             );
         }
+        if let Some(ref ready_path) = self.state.options.ready_file {
+            remove_ready_file(ready_path);
+        }
         self.state.store.close();
         ServeStats {
             accepted_connections: self.state.accepted.load(Ordering::SeqCst),
@@ -185,14 +291,22 @@ impl ServerHandle {
 /// Bind and start serving. Returns as soon as the listener is bound, so a caller (or a test) can
 /// read `local_addr()` — including the kernel-assigned port when `addr` used port 0.
 pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
+    if options.auth_token.is_none() && !options.allow_unauthenticated_for_testing {
+        anyhow::bail!("rag-rat serve requires authentication; provide auth_token or enable allow_unauthenticated_for_testing");
+    }
     ensure_loopback(options.addr.ip())?;
     let listener = TcpListener::bind(options.addr).await?;
     let local_addr = listener.local_addr()?;
     // Belt and braces: a listener could only ever end up non-loopback through a future refactor,
     // and this daemon must fail closed rather than serve the network.
     ensure_loopback(local_addr.ip())?;
+
+    if let Some(ref ready_file) = options.ready_file {
+        write_ready_file(ready_file, local_addr)?;
+    }
+
     let state = Arc::new(ServerState {
-        store: Store::new(options.max_idle_handles_per_repo),
+        store: Store::new(options.database.clone(), options.max_idle_handles_per_repo),
         tracker: TaskTracker::new(),
         shutdown: Cancel::new(),
         started: Instant::now(),
@@ -344,6 +458,21 @@ where
             },
         };
 
+        if !state.options.allow_unauthenticated_for_testing {
+            let authenticated = match (&state.options.auth_token, &raw.auth_token) {
+                (Some(expected), Some(got)) if !got.is_empty() => constant_time_eq(expected, got),
+                _ => false,
+            };
+            if !authenticated {
+                let error = ServeError::new(
+                    ErrorCode::Unauthorized,
+                    "authentication required: missing or invalid auth_token",
+                );
+                send_response(&outgoing, &state, Response::failed(Some(raw.id), &error)).await;
+                continue;
+            }
+        }
+
         // `cancel` is answered on the reader, never queued behind a busy blocking pool — a cancel
         // that had to wait for a worker slot would be useless.
         if raw.method == Method::Cancel.as_wire_str() {
@@ -408,6 +537,19 @@ fn parse_request(payload: &[u8]) -> Result<RawRequest, Box<(Option<RequestId>, S
     let raw: RawRequest = serde_json::from_value(value).map_err(|error| {
         Box::new((id.clone(), ServeError::new(ErrorCode::InvalidRequest, error.to_string())))
     })?;
+
+    if let RequestId::Number(n) = raw.id {
+        if n <= 0 {
+            return Err(Box::new((
+                Some(raw.id),
+                ServeError::new(
+                    ErrorCode::InvalidRequest,
+                    "numeric request id must be positive (1..i64::MAX)",
+                ),
+            )));
+        }
+    }
+
     if !protocol_version_supported(&raw.protocol_version) {
         return Err(Box::new((
             Some(raw.id),
@@ -555,7 +697,7 @@ async fn dispatch(state: Arc<ServerState>, raw: RawRequest) -> Result<Value, Ser
 
     if method.is_index_write() {
         let paths = methods::index_paths_for(method, raw.params)?;
-        let key = methods::index_flight_key(&ctx.repo, method, &paths);
+        let key = methods::index_flight_key(&ctx.repo, ctx.worktree_root.as_deref(), method, &paths);
         let flight_state = Arc::clone(&state);
         let flight_ctx = Arc::clone(&ctx);
         let flight_paths = paths.clone();
