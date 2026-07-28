@@ -23,9 +23,9 @@ pub use migrations::{
     apply_oplog_device_x25519, apply_oplog_local_account, apply_oplog_storage,
     apply_oplog_stream_scoping, apply_oracle_tables, apply_papertrail_binding_health,
     apply_papertrail_distill_substrate, apply_papertrail_mirror_resume_state,
-    apply_papertrail_provider_neutral_schema, apply_repo_id_core_scoping,
-    apply_repo_id_periphery_scoping, apply_repos_registry, apply_scip_moniker_anchors,
-    apply_sync_invites, apply_sync_invites_normalized_receipts,
+    apply_papertrail_provider_neutral_schema, apply_receiver_type_hint_interning,
+    apply_repo_id_core_scoping, apply_repo_id_periphery_scoping, apply_repos_registry,
+    apply_scip_moniker_anchors, apply_sync_invites, apply_sync_invites_normalized_receipts,
     apply_sync_origin_and_edge_tombstone, apply_table_sync_tables,
 };
 pub use migrations::{column_exists, rebuild_repo_memory_fts_with_repo_id, table_exists};
@@ -49,7 +49,7 @@ use serde::Serialize;
 
 use crate::hooks::MigrationHooks;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 92;
+pub const LATEST_SCHEMA_VERSION: u32 = 93;
 
 /// Every oracle-DERIVED persisted table — the outputs an `oracle run` writes that must OUTLIVE a
 /// reindex.
@@ -696,6 +696,10 @@ const MIGRATION_092_DESCRIPTION: &str =
      DeviceAdd envelope; the account bootstrap is already durable in the grow-only candidate DAG, \
      and receipt replay reconstructs the snapshot from it instead of storing one full copy per \
      invite (quadratic growth across a fleet). Table rebuild preserving every row";
+const MIGRATION_093_ID: &str = "093_receiver_type_hint_interning";
+const MIGRATION_093_CHECKSUM: &str = "sha256:rag-rat-receiver-type-hint-interning-v93";
+const MIGRATION_093_DESCRIPTION: &str =
+    "Add edges_data.receiver_type_hint_id for conservative Rust receiver-type resolution";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1444,6 +1448,12 @@ const ADDITIVE_MIGRATIONS: &[Migration] = &[
         checksum: MIGRATION_092_CHECKSUM,
         description: MIGRATION_092_DESCRIPTION,
         apply: MigrationFn::Plain(apply_sync_invites_normalized_receipts),
+    },
+    Migration {
+        id: MIGRATION_093_ID,
+        checksum: MIGRATION_093_CHECKSUM,
+        description: MIGRATION_093_DESCRIPTION,
+        apply: MigrationFn::Plain(apply_receiver_type_hint_interning),
     },
 ];
 
