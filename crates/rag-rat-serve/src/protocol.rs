@@ -272,12 +272,31 @@ impl ServeError {
     }
 
     pub fn to_wire(&self) -> WireError {
+        let message = redact_path_bearing_errors(&self.message);
         WireError {
             code: self.code.as_wire_str().to_string(),
-            message: self.message.clone(),
+            message,
             retryable: self.code.retryable(),
-            details: self.details.clone(),
+            details: self.details.clone().map(redact_json_paths),
         }
+    }
+}
+
+pub fn redact_path_bearing_errors(msg: &str) -> String {
+    let re = regex::Regex::new(r"/(?:[a-zA-Z0-9._-]+/)+[a-zA-Z0-9._-]*").unwrap();
+    re.replace_all(msg, "[redacted_path]").to_string()
+}
+
+fn redact_json_paths(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(value) =>
+            serde_json::Value::String(redact_path_bearing_errors(&value)),
+        serde_json::Value::Array(values) =>
+            serde_json::Value::Array(values.into_iter().map(redact_json_paths).collect()),
+        serde_json::Value::Object(values) => serde_json::Value::Object(
+            values.into_iter().map(|(key, value)| (key, redact_json_paths(value))).collect(),
+        ),
+        value => value,
     }
 }
 

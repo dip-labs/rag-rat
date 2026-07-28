@@ -434,7 +434,12 @@ pub fn index_flight_key(
     let wt = worktree_root.map(crate::store::worktree_id_of).unwrap_or_default();
     match method {
         Method::IndexPaths => {
-            format!("{}\u{1}{}\u{1}paths\u{1}{}", repo.repository_root.display(), wt, paths.join("\u{2}"))
+            format!(
+                "{}\u{1}{}\u{1}paths\u{1}{}",
+                repo.repository_root.display(),
+                wt,
+                paths.join("\u{2}")
+            )
         },
         _ => format!("{}\u{1}{}\u{1}changed", repo.repository_root.display(), wt),
     }
@@ -463,16 +468,20 @@ pub fn run_index(
     method: Method,
     paths: &[String],
 ) -> Result<Value, ServeError> {
+    let _writer_guard =
+        ctx.store.index_writer_lock.lock().expect("serve index writer lock poisoned");
+
     let config = &ctx.repo.config;
     let is_linked_worktree = match ctx.worktree_root.as_deref() {
-        Some(wt) => crate::store::worktree_id_of(&ctx.repo.config.root) != crate::store::worktree_id_of(wt),
+        Some(wt) =>
+            crate::store::worktree_id_of(&ctx.repo.config.root) != crate::store::worktree_id_of(wt),
         None => false,
     };
 
     let mut db = if is_linked_worktree {
         let wt_root = ctx.worktree_root.as_ref().unwrap();
-        let mut handle = IndexDatabase::open_config(config)
-            .map_err(|error| classify_internal(&error))?;
+        let mut handle =
+            IndexDatabase::open_config(config).map_err(|error| classify_internal(&error))?;
         match method {
             Method::IndexPaths => {
                 let owned: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
@@ -505,16 +514,24 @@ pub fn run_index(
     };
 
     // Make sure the active context matches the requested scope (for linked worktree or base)
-    if let Some(wt) = ctx.worktree_root.as_deref() {
-        let _ = db.use_worktree_scope(&config.root, Some(wt));
-    }
+    db.use_worktree_scope(&config.root, ctx.worktree_root.as_deref())
+        .map_err(|error| classify_internal(&error))?;
+    ctx.repo.verify_scope(&db, ctx.worktree_root.as_deref())?;
 
     // A pass may flip the repo's live files generation; a pooled read handle pinned the previous
     // one at open, so drop the idle pool and let the next reader open on the new generation.
     ctx.repo.flush_idle();
     let files: i64 = db
         .connection()
-        .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
+        .query_row("SELECT COUNT(*) FROM temp.files", [], |row| row.get(0))
+        .or_else(|_| {
+            db.connection().query_row(
+                "SELECT COUNT(*) FROM main.files WHERE repo_id = ?1 AND generation = ?2 AND kind \
+                 != 'deleted'",
+                rusqlite::params![db.active_repo_id, db.active_generation],
+                |row| row.get(0),
+            )
+        })
         .map_err(|error| ServeError::new(ErrorCode::Internal, error.to_string()))?;
     Ok(json!({
         "scope": scope_value(ctx, &db),

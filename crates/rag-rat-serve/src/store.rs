@@ -146,6 +146,7 @@ impl RepoEntry {
             let scoped = db
                 .use_worktree_scope(&self.config.root, worktree_root)
                 .map_err(|error| classify_open(&error));
+            let is_scoped_ok = scoped.is_ok();
             let outcome = match scoped {
                 Ok(()) => self.verify_scope(&db, worktree_root).and_then(|()| work(&db)),
                 Err(error) => Err(error),
@@ -163,9 +164,13 @@ impl RepoEntry {
                     std::thread::sleep(std::time::Duration::from_millis(25u64 << attempt.min(4)));
                 },
                 Err(error) => {
-                    // A handle that failed for a NON-busy reason still holds a valid connection
-                    // (a not-found symbol, a bad path); pool it so the next request reuses it.
-                    self.release(db);
+                    // A handle whose scope switch or scope verification failed must be dropped,
+                    // so a handle with bad/stale scope is never returned to the idle pool.
+                    if !is_scoped_ok || error.code == ErrorCode::WorktreeInvalid {
+                        drop(db);
+                    } else {
+                        self.release(db);
+                    }
                     return Err(error);
                 },
             }
@@ -174,7 +179,7 @@ impl RepoEntry {
 
     /// STRICT scope verification (see the module doc): the connection must have landed on exactly
     /// the worktree the request named.
-    fn verify_scope(
+    pub fn verify_scope(
         &self,
         db: &IndexDatabase,
         worktree_root: Option<&Path>,
@@ -204,7 +209,15 @@ impl RepoEntry {
 fn assert_index_present(db: &IndexDatabase, repository_root: &Path) -> Result<(), ServeError> {
     let files: i64 = db
         .connection()
-        .query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))
+        .query_row("SELECT COUNT(*) FROM temp.files", [], |row| row.get(0))
+        .or_else(|_| {
+            db.connection().query_row(
+                "SELECT COUNT(*) FROM main.files WHERE repo_id = ?1 AND generation = ?2 AND kind \
+                 != 'deleted'",
+                rusqlite::params![db.active_repo_id, db.active_generation],
+                |row| row.get(0),
+            )
+        })
         .map_err(|error| ServeError::new(ErrorCode::Internal, error.to_string()))?;
     if files > 0 {
         return Ok(());
@@ -224,6 +237,7 @@ pub struct Store {
     repos: std::sync::Mutex<HashMap<PathBuf, Arc<RepoEntry>>>,
     max_idle_per_repo: usize,
     flights: Flights,
+    pub index_writer_lock: std::sync::Mutex<()>,
 }
 
 impl Store {
@@ -233,6 +247,7 @@ impl Store {
             repos: std::sync::Mutex::new(HashMap::new()),
             max_idle_per_repo: max_idle_per_repo.max(1),
             flights: Flights::default(),
+            index_writer_lock: std::sync::Mutex::new(()),
         })
     }
 
@@ -252,7 +267,8 @@ impl Store {
                 format!("cannot resolve repository_root {repository_root}: {error}"),
             )
         })?;
-        let root = rag_rat_base::config::main_worktree_root(&canonical_raw).unwrap_or(canonical_raw);
+        let root =
+            rag_rat_base::config::main_worktree_root(&canonical_raw).unwrap_or(canonical_raw);
         if let Some(entry) = self.repos.lock().expect("serve repo cache poisoned").get(&root) {
             return Ok(Arc::clone(entry));
         }

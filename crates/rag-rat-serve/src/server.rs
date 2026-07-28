@@ -113,39 +113,53 @@ fn ensure_loopback(ip: IpAddr) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let a_bytes = a.as_bytes();
-    let b_bytes = b.as_bytes();
-    if a_bytes.len() != b_bytes.len() {
-        return false;
-    }
+pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let hash_a = Sha256::digest(a.as_bytes());
+    let hash_b = Sha256::digest(b.as_bytes());
     let mut diff = 0u8;
-    for (x, y) in a_bytes.iter().zip(b_bytes.iter()) {
+    for (x, y) in hash_a.iter().zip(hash_b.iter()) {
         diff |= x ^ y;
     }
     diff == 0
 }
 
-fn write_ready_file(ready_path: &std::path::Path, addr: SocketAddr) -> anyhow::Result<()> {
-    let parent = ready_path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    if !parent.exists() {
-        anyhow::bail!("ready_file parent directory does not exist: {}", parent.display());
+struct TempCleanup<'a>(&'a std::path::Path, bool);
+impl Drop for TempCleanup<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            let _ = std::fs::remove_file(self.0);
+        }
     }
-    let parent_meta = std::fs::symlink_metadata(parent)?;
+}
+
+pub(crate) fn write_ready_file(
+    ready_path: &std::path::Path,
+    addr: SocketAddr,
+) -> anyhow::Result<()> {
+    let parent = ready_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let parent_meta = std::fs::symlink_metadata(parent).map_err(|e| {
+        anyhow::anyhow!("ready_file parent directory {} check failed: {e}", parent.display())
+    })?;
     if parent_meta.file_type().is_symlink() {
         anyhow::bail!("ready_file parent directory {} must not be a symlink", parent.display());
+    }
+    if !parent_meta.is_dir() {
+        anyhow::bail!("ready_file parent {} is not a directory", parent.display());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let current_uid = unsafe { libc::getuid() };
         if parent_meta.uid() != current_uid {
-            anyhow::bail!("ready_file parent directory {} is owned by a foreign user", parent.display());
+            anyhow::bail!(
+                "ready_file parent directory {} is owned by a foreign user",
+                parent.display()
+            );
         }
     }
 
-    if ready_path.exists() {
-        let meta = std::fs::symlink_metadata(ready_path)?;
+    if let Ok(meta) = std::fs::symlink_metadata(ready_path) {
         if meta.file_type().is_symlink() {
             anyhow::bail!("ready_file destination {} must not be a symlink", ready_path.display());
         }
@@ -154,7 +168,10 @@ fn write_ready_file(ready_path: &std::path::Path, addr: SocketAddr) -> anyhow::R
             use std::os::unix::fs::MetadataExt;
             let current_uid = unsafe { libc::getuid() };
             if meta.uid() != current_uid {
-                anyhow::bail!("ready_file destination {} is owned by a foreign user", ready_path.display());
+                anyhow::bail!(
+                    "ready_file destination {} is owned by a foreign user",
+                    ready_path.display()
+                );
             }
         }
     }
@@ -167,14 +184,18 @@ fn write_ready_file(ready_path: &std::path::Path, addr: SocketAddr) -> anyhow::R
     });
     let payload = serde_json::to_vec_pretty(&record)?;
 
-    let tmp_path = ready_path.with_extension(format!("tmp.{}", std::process::id()));
+    static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let counter = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = ready_path.with_extension(format!("tmp.{}.{}", std::process::id(), counter));
+    let mut cleanup = TempCleanup(&tmp_path, true);
+
     {
         use std::fs::OpenOptions;
         #[cfg(unix)]
         use std::os::unix::fs::OpenOptionsExt;
 
         let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         options.mode(0o600);
 
@@ -184,25 +205,43 @@ fn write_ready_file(ready_path: &std::path::Path, addr: SocketAddr) -> anyhow::R
         file.flush()?;
         file.sync_all()?;
     }
+
+    if let Ok(meta) = std::fs::symlink_metadata(ready_path) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("ready_file destination {} must not be a symlink", ready_path.display());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let current_uid = unsafe { libc::getuid() };
+            if meta.uid() != current_uid {
+                anyhow::bail!(
+                    "ready_file destination {} is owned by a foreign user",
+                    ready_path.display()
+                );
+            }
+        }
+    }
+
     std::fs::rename(&tmp_path, ready_path)?;
+    cleanup.1 = false;
     Ok(())
 }
 
-fn remove_ready_file(ready_path: &std::path::Path) {
-    if ready_path.exists() {
-        if let Ok(meta) = std::fs::symlink_metadata(ready_path) {
-            if !meta.file_type().is_symlink() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    let current_uid = unsafe { libc::getuid() };
-                    if meta.uid() != current_uid {
-                        return;
-                    }
-                }
-                let _ = std::fs::remove_file(ready_path);
+pub(crate) fn remove_ready_file(ready_path: &std::path::Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(ready_path) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let current_uid = unsafe { libc::getuid() };
+            if meta.uid() != current_uid {
+                return;
             }
         }
+        let _ = std::fs::remove_file(ready_path);
     }
 }
 
@@ -292,7 +331,10 @@ impl ServerHandle {
 /// read `local_addr()` — including the kernel-assigned port when `addr` used port 0.
 pub async fn serve(options: ServeOptions) -> anyhow::Result<ServerHandle> {
     if options.auth_token.is_none() && !options.allow_unauthenticated_for_testing {
-        anyhow::bail!("rag-rat serve requires authentication; provide auth_token or enable allow_unauthenticated_for_testing");
+        anyhow::bail!(
+            "rag-rat serve requires authentication; provide auth_token or enable \
+             allow_unauthenticated_for_testing"
+        );
     }
     ensure_loopback(options.addr.ip())?;
     let listener = TcpListener::bind(options.addr).await?;
@@ -538,16 +580,14 @@ fn parse_request(payload: &[u8]) -> Result<RawRequest, Box<(Option<RequestId>, S
         Box::new((id.clone(), ServeError::new(ErrorCode::InvalidRequest, error.to_string())))
     })?;
 
-    if let RequestId::Number(n) = raw.id {
-        if n <= 0 {
-            return Err(Box::new((
-                Some(raw.id),
-                ServeError::new(
-                    ErrorCode::InvalidRequest,
-                    "numeric request id must be positive (1..i64::MAX)",
-                ),
-            )));
-        }
+    if matches!(raw.id, RequestId::Number(n) if n <= 0) {
+        return Err(Box::new((
+            Some(raw.id),
+            ServeError::new(
+                ErrorCode::InvalidRequest,
+                "numeric request id must be positive (1..i64::MAX)",
+            ),
+        )));
     }
 
     if !protocol_version_supported(&raw.protocol_version) {
@@ -697,7 +737,8 @@ async fn dispatch(state: Arc<ServerState>, raw: RawRequest) -> Result<Value, Ser
 
     if method.is_index_write() {
         let paths = methods::index_paths_for(method, raw.params)?;
-        let key = methods::index_flight_key(&ctx.repo, ctx.worktree_root.as_deref(), method, &paths);
+        let key =
+            methods::index_flight_key(&ctx.repo, ctx.worktree_root.as_deref(), method, &paths);
         let flight_state = Arc::clone(&state);
         let flight_ctx = Arc::clone(&ctx);
         let flight_paths = paths.clone();

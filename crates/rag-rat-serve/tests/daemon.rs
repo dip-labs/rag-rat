@@ -807,7 +807,8 @@ async fn auth_token_required_and_validated_on_all_methods() {
     assert_eq!(ok(&res)["scope"]["repository_root"], json!(fixture.alpha_root()));
 
     // 5. Correct auth_token on cancel
-    let req = Client::request_with_auth(5, "cancel", Some(secret), None, None, json!({ "target_id": 4 }));
+    let req =
+        Client::request_with_auth(5, "cancel", Some(secret), None, None, json!({ "target_id": 4 }));
     let res = client.call(&req).await.unwrap();
     assert!(ok(&res).get("cancelled").is_some());
 
@@ -872,6 +873,72 @@ async fn unlinked_worktree_rejected_with_typed_error() {
     assert_eq!(error_code(&res), "worktree_invalid");
 
     drop(client);
+    let stats = server.shutdown().await;
+    assert_eq!(stats.leaked_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unindexed_second_repo_in_shared_db_returns_index_missing() {
+    let _fixture = fixture();
+    let server = start().await;
+    let mut client = Client::connect(server.local_addr()).await.unwrap();
+
+    let second_dir = tempfile::tempdir().unwrap();
+    let unindexed_root = second_dir.path().to_str().unwrap();
+    std::process::Command::new("git")
+        .args(["init", unindexed_root])
+        .output()
+        .expect("git init second_dir");
+    std::process::Command::new("git")
+        .args(["-C", unindexed_root, "config", "user.name", "Test"])
+        .output()
+        .expect("git config name");
+    std::process::Command::new("git")
+        .args(["-C", unindexed_root, "config", "user.email", "test@example.com"])
+        .output()
+        .expect("git config email");
+    std::process::Command::new("git")
+        .args(["-C", unindexed_root, "commit", "--allow-empty", "-m", "initial commit"])
+        .output()
+        .expect("git commit second_dir");
+
+    let req = Client::request(1, "status", Some(unindexed_root), None, json!({}));
+    let res = client.call(&req).await.unwrap();
+    assert_eq!(error_code(&res), "index_missing");
+
+    drop(client);
+    let stats = server.shutdown().await;
+    assert_eq!(stats.leaked_tasks, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_writes_across_repos_and_worktrees_succeed_without_sqlite_busy() {
+    let fixture = fixture();
+    let server = start().await;
+
+    let mut handles = Vec::new();
+    for i in 0..10 {
+        let alpha = fixture.alpha_root();
+        let beta = fixture.beta_root();
+        let alpha_wt = fixture.alpha_worktree.to_string_lossy().to_string();
+        let addr = server.local_addr();
+        handles.push(tokio::spawn(async move {
+            let mut client = Client::connect(addr).await.unwrap();
+            let (repo, wt) = match i % 3 {
+                0 => (alpha.as_str(), Some(alpha_wt.as_str())),
+                1 => (alpha.as_str(), None),
+                _ => (beta.as_str(), None),
+            };
+            let req = Client::request(i as i64 + 1, "index.changed", Some(repo), wt, json!({}));
+            let res = client.call(&req).await.unwrap();
+            assert!(res.error.is_none(), "write failed: {:?}", res.error);
+        }));
+    }
+
+    for handle in handles {
+        handle.await.unwrap();
+    }
+
     let stats = server.shutdown().await;
     assert_eq!(stats.leaked_tasks, 0);
 }

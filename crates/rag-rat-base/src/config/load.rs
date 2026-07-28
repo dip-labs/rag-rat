@@ -342,22 +342,25 @@ impl Config {
 
     /// A minimal config for `rag-rat serve` on a repository without a `rag-rat.toml`.
     /// Points `database` to the daemon-owned shared store, configures Rust target bindings
-    /// for existing source trees, and sets `allow_empty: true` so the repository can be indexed cleanly.
+    /// scanning from root (`.`) to include all Rust sources across Cargo workspaces (root src
+    /// and nested workspace members such as `crates/*/src`), while excluding `.git`, `target`,
+    /// `.cache`, `cache`, and `generated` directories according to a deterministic documented rule,
+    /// and sets `allow_empty: true` so the repository can be indexed cleanly.
     pub fn minimal_for_serve(database: PathBuf, root: PathBuf) -> Self {
-        let mut targets = Vec::new();
-        let src_dir = if root.join("src").is_dir() {
-            PathBuf::from("src")
-        } else {
-            PathBuf::from(".")
-        };
-        targets.push(ResolvedTarget {
+        let targets = vec![ResolvedTarget {
             name: "rust".to_string(),
             language: Language::Rust,
-            directories: vec![src_dir],
+            directories: vec![PathBuf::from(".")],
             include: Language::Rust.default_include_globs(),
-            exclude: Vec::new(),
+            exclude: vec![
+                "**/.git/**".to_string(),
+                "**/target/**".to_string(),
+                "**/.cache/**".to_string(),
+                "**/cache/**".to_string(),
+                "**/generated/**".to_string(),
+            ],
             kind: TargetKind::Source,
-        });
+        }];
 
         Self {
             root,

@@ -364,3 +364,111 @@ fn responses_carry_exactly_one_of_result_or_error() {
     let anonymous = Response::failed(None, &ServeError::new(ErrorCode::InvalidFrame, "bad"));
     assert_eq!(serde_json::to_value(&anonymous).unwrap()["id"], json!(null));
 }
+
+#[test]
+fn auth_constant_time_eq_handles_short_long_and_equal_tokens() {
+    let token = "secret_token_12345";
+    assert!(crate::server::constant_time_eq(token, "secret_token_12345"));
+    assert!(!crate::server::constant_time_eq(token, "secret_token_12344"));
+    assert!(!crate::server::constant_time_eq(token, "secret_token"));
+    assert!(!crate::server::constant_time_eq(token, "secret_token_12345_extra_long"));
+    assert!(!crate::server::constant_time_eq(token, ""));
+}
+
+#[test]
+fn internal_errors_redact_absolute_paths() {
+    let err =
+        ServeError::new(ErrorCode::Internal, "failed to open DB at /Users/alex/test/db.sqlite");
+    let wire = err.to_wire();
+    assert!(!wire.message.contains("/Users/alex/test/db.sqlite"));
+    assert!(wire.message.contains("[redacted_path]"));
+}
+
+#[test]
+fn every_wire_error_redacts_paths_in_messages_and_details() {
+    let err = ServeError::new(
+        ErrorCode::RepositoryNotFound,
+        "repository /Users/alex/source/repo was not found",
+    )
+    .with_details(serde_json::json!({
+        "root": "/Users/alex/source/repo",
+        "nested": ["/private/tmp/worktree", 7],
+    }));
+
+    let wire = err.to_wire();
+    assert_eq!(wire.message, "repository [redacted_path] was not found");
+    assert_eq!(
+        wire.details,
+        Some(serde_json::json!({
+            "root": "[redacted_path]",
+            "nested": ["[redacted_path]", 7],
+        }))
+    );
+}
+
+#[test]
+fn ready_file_publication_security_and_symlink_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let ready_path = dir.path().join("ready.json");
+    let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
+
+    // Normal publication works
+    crate::server::write_ready_file(&ready_path, addr).unwrap();
+    assert!(ready_path.exists());
+    let content = std::fs::read_to_string(&ready_path).unwrap();
+    assert!(content.contains("127.0.0.1:8080"));
+
+    // Cleanup works
+    crate::server::remove_ready_file(&ready_path);
+    assert!(!ready_path.exists());
+
+    // Pre-created symlink destination is refused and target is NOT written
+    let target = dir.path().join("unrelated_target.txt");
+    std::fs::write(&target, "do not touch").unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &ready_path).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&target, &ready_path).unwrap();
+
+    assert!(crate::server::write_ready_file(&ready_path, addr).is_err());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "do not touch");
+
+    // remove_ready_file on a symlink destination does NOT remove the target file
+    crate::server::remove_ready_file(&ready_path);
+    assert!(target.exists());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "do not touch");
+
+    let _ = std::fs::remove_file(&ready_path);
+
+    // Broken symlink test
+    let broken_target = dir.path().join("non_existent_file.txt");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&broken_target, &ready_path).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&broken_target, &ready_path).unwrap();
+
+    assert!(crate::server::write_ready_file(&ready_path, addr).is_err());
+    crate::server::remove_ready_file(&ready_path);
+    let _ = std::fs::remove_file(&ready_path);
+}
+
+#[test]
+fn minimal_for_serve_indexes_cargo_workspace_members_and_excludes_target_and_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+
+    std::fs::create_dir_all(root.join("crates/member_a/src")).unwrap();
+    std::fs::write(root.join("crates/member_a/src/lib.rs"), "pub fn member_a() {}\n").unwrap();
+    std::fs::create_dir_all(root.join("target/debug")).unwrap();
+    std::fs::write(root.join("target/debug/dummy.rs"), "pub fn dummy() {}\n").unwrap();
+    std::fs::create_dir_all(root.join("generated")).unwrap();
+    std::fs::write(root.join("generated/gen.rs"), "pub fn gen() {}\n").unwrap();
+
+    let db_path = root.join("test.sqlite");
+    let config = rag_rat_base::config::Config::minimal_for_serve(db_path, root);
+    assert_eq!(config.targets.len(), 1);
+    assert_eq!(config.targets[0].directories, vec![std::path::PathBuf::from(".")]);
+    assert!(config.targets[0].exclude.contains(&"**/target/**".to_string()));
+    assert!(config.targets[0].exclude.contains(&"**/generated/**".to_string()));
+}
