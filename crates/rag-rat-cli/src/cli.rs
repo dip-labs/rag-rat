@@ -82,6 +82,12 @@ pub(crate) enum Command {
     /// Run the stdio MCP server.
     Mcp,
 
+    /// Run the loopback-only query daemon: ONE long-lived process serving every registered
+    /// repository and linked worktree over a length-prefixed JSON protocol. Not MCP, and never a
+    /// process per request — clients keep a persistent connection and name their
+    /// `repository_root` per request.
+    Serve(ServeArgs),
+
     /// Inspect and re-anchor source-anchored repo memories.
     Memory(MemoryArgs),
 
@@ -154,6 +160,26 @@ pub(crate) enum Command {
     /// Check crates.io for a newer published rag-rat, refresh the cache, and print current vs
     /// latest.
     VersionCheck,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ServeArgs {
+    /// Numeric loopback `ip:port` to bind. Hostnames (`localhost:…`) and wildcard/non-loopback
+    /// addresses are REFUSED, not warned about: the daemon serves indexed source for every repo on
+    /// the machine with no authentication, so it must never be reachable off the box. Port 0 asks
+    /// the kernel for a free port, printed on startup.
+    #[arg(long, default_value = "127.0.0.1:7717")]
+    pub addr: String,
+    /// Maximum concurrent client connections.
+    #[arg(long, default_value_t = 64)]
+    pub max_connections: usize,
+    /// Maximum concurrent in-flight requests per connection. A request over the cap is answered
+    /// immediately with the retryable `overloaded` error rather than queued.
+    #[arg(long, default_value_t = 32)]
+    pub max_inflight: usize,
+    /// Default per-request deadline in milliseconds; a request may ask for less via `deadline_ms`.
+    #[arg(long, default_value_t = 30_000)]
+    pub request_timeout_ms: u64,
 }
 
 #[derive(Debug, Args)]

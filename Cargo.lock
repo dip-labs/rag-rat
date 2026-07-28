@@ -4878,6 +4878,7 @@ dependencies = [
  "rag-rat-oracle",
  "rag-rat-papertrail",
  "rag-rat-query",
+ "rag-rat-serve",
  "rag-rat-sync",
  "ratatui",
  "rusqlite",
@@ -5154,6 +5155,22 @@ dependencies = [
  "sha2",
  "strum",
  "tempfile",
+]
+
+[[package]]
+name = "rag-rat-serve"
+version = "0.21.1"
+dependencies = [
+ "anyhow",
+ "rag-rat-base",
+ "rag-rat-core",
+ "rag-rat-db",
+ "rag-rat-query",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

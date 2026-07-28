@@ -95,6 +95,9 @@ fn main() -> anyhow::Result<()> {
         // agent-hook.
         Cmd::EditReindex(args) => return agent_hook::edit_reindex::run(&args.cwd, &args.paths),
         Cmd::Mcp => return run_mcp(cli.config.as_deref(), cli.json),
+        // The daemon is repo-AGNOSTIC: it resolves a config per request from the client's
+        // `repository_root`, so — like `status` — it must start outside any rag-rat checkout.
+        Cmd::Serve(args) => return run_serve(args),
         Cmd::Doctor(args) => return run_doctor(args, cli.config.as_deref()),
         // `status` is a cross-repo view of the consolidated global store, so — like `doctor` — it
         // tolerates config absence: outside a rag-rat repo it still reports the machine-global
@@ -121,6 +124,7 @@ fn main() -> anyhow::Result<()> {
         | Cmd::AgentHook
         | Cmd::EditReindex(_)
         | Cmd::Mcp
+        | Cmd::Serve(_)
         | Cmd::Doctor(_)
         | Cmd::Status
         | Cmd::Rm(_) => unreachable!("handled before the config load above"),
@@ -455,6 +459,58 @@ fn run_mcp(explicit: Option<&str>, json: bool) -> anyhow::Result<()> {
         None => runtime.block_on(rag_rat_mcp::server::run_stdio_dormant(output_format))?,
     }
     Ok(())
+}
+
+/// Run the loopback query daemon. Deliberately CONFIG-LESS at startup: one daemon serves every
+/// registered repository, resolving (and caching) a config per request from the client's
+/// `repository_root`, so it starts anywhere — including outside a rag-rat checkout.
+///
+/// Shutdown is graceful: `SIGINT`/`SIGTERM` (Ctrl-C on every platform) stops the listener, lets
+/// in-flight requests finish under their own deadlines, and closes the pooled SQLite handles.
+fn run_serve(args: &crate::cli::ServeArgs) -> anyhow::Result<()> {
+    let addr = rag_rat_serve::parse_loopback_addr(&args.addr)?;
+    let options = rag_rat_serve::ServeOptions {
+        addr,
+        max_connections: args.max_connections.max(1),
+        max_inflight_per_connection: args.max_inflight.max(1),
+        request_deadline: std::time::Duration::from_millis(args.request_timeout_ms.max(1)),
+        ..Default::default()
+    };
+    // The handler work is blocking SQLite on `spawn_blocking`, so the async side stays small; a
+    // multi-thread runtime keeps the accept loop and the per-connection writers responsive while
+    // queries run.
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    runtime.block_on(async move {
+        let handle = rag_rat_serve::serve(options).await?;
+        eprintln!("rag-rat serve listening on {}", handle.local_addr());
+        let shutdown = async {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                let mut term = signal(SignalKind::terminate())?;
+                tokio::select! {
+                    result = tokio::signal::ctrl_c() => result?,
+                    _ = term.recv() => {},
+                }
+                Ok::<(), anyhow::Error>(())
+            }
+            #[cfg(not(unix))]
+            {
+                tokio::signal::ctrl_c().await?;
+                Ok::<(), anyhow::Error>(())
+            }
+        };
+        shutdown.await?;
+        let stats = handle.shutdown().await;
+        eprintln!(
+            "rag-rat serve stopped: {} connections, {} requests served, {} failed, {} leaked tasks",
+            stats.accepted_connections,
+            stats.served_requests,
+            stats.failed_requests,
+            stats.leaked_tasks
+        );
+        Ok::<(), anyhow::Error>(())
+    })
 }
 
 /// Run `doctor`, tolerating the ABSENCE of a config: with no `rag-rat.toml` at or above the cwd,
