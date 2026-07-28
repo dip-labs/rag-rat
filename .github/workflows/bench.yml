@@ -57,6 +57,7 @@ jobs:
           path: target/bench-corpus
           key: bench-corpus-cargo-0.97.1
       - uses: bencherdev/bencher@main
+        if: env.BENCHER_API_KEY != ''
 
       # Instruction counts — TRACKING ONLY, no `--err`. iai is *mostly* deterministic, but the
       # search path iterates `HashMap`s seeded by `RandomState`, so instruction counts jitter a few
@@ -65,6 +66,7 @@ jobs:
       # of hard-failing the workflow — same "headline signal, not a gate" stance as bench-release.
       # Re-arm `--err` (with a sane boundary above the jitter) once the baseline has stabilised.
       - name: Track instruction counts (iai-callgrind)
+        if: env.BENCHER_API_KEY != ''
         run: |
           bencher run \
             --branch main \
@@ -75,8 +77,13 @@ jobs:
             --thresholds-reset \
             "cargo bench --no-default-features --bench rag_pipeline"
 
+      - name: Run instruction benchmark locally
+        if: env.BENCHER_API_KEY == ''
+        run: cargo bench --no-default-features --bench rag_pipeline
+
       # Wall-clock time — statistical threshold (criterion is noisy). Tracking only, same rationale.
       - name: Track wall-clock index time (criterion)
+        if: env.BENCHER_API_KEY != ''
         run: |
           bencher run \
             --branch main \
@@ -86,6 +93,10 @@ jobs:
             --threshold-upper-boundary 0.95 \
             --thresholds-reset \
             "cargo bench --no-default-features --bench index_time"
+
+      - name: Run wall-clock benchmark locally
+        if: env.BENCHER_API_KEY == ''
+        run: cargo bench --no-default-features --bench index_time
 
   # Search-quality headline (#19): commit-replay recall over the self-index at HEAD, tracked in
   # Bencher. recall@3 is the metric an agent actually feels — "did the right chunk land in the first
@@ -117,6 +128,7 @@ jobs:
           path: ${{ github.workspace }}/.rag-rat-models
           key: rag-rat-models-minilm-v1
       - uses: bencherdev/bencher@main
+        if: env.BENCHER_API_KEY != ''
 
       - name: Build the eval-feature binary
         run: cargo build --release -p rag-rat --features eval --locked
@@ -153,6 +165,7 @@ jobs:
       # place. No `--err` (tracking, not a gate) — a real drop alerts via the boundary; a noisy dip
       # doesn't fail the run.
       - name: Track search recall (Bencher)
+        if: env.BENCHER_API_KEY != ''
         run: |
           bencher run \
             --branch main \
